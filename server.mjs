@@ -25,7 +25,7 @@ const MIME_TYPES = {
 function buildMarkdownRunbook(host) {
   return `# DDx · Science-Baked Clinical Differential Diagnosis & Triage Studio
 
-Classify patient symptoms and medical antecedents across 49 DDXPlus pathologies (ICD-10) using deterministic QMR-DT Bipartite Bayesian Network + Phrank Information Content (IC) scoring and TypeSafe System One (\`jev-latest\`) or in-browser OpenJev (\`Qwen3.5-4B\` GGUF WASM).
+Classify patient symptoms and medical antecedents across 49 DDXPlus pathologies (ICD-10) using deterministic QMR-DT Bipartite Bayesian Network + Phrank Information Content (IC) scoring and TypeSafe System One (\`jev-latest\`) or in-browser OpenJev (\`MiniCPM5-2B\` / \`Qwen3.5-4B\` GGUF WASM).
 
 ## Scientific Foundation
 1. **DDXPlus Knowledge Base (Fansi Tchango et al., NeurIPS 2022)**:
@@ -36,8 +36,8 @@ Classify patient symptoms and medical antecedents across 49 DDXPlus pathologies 
    - Weights each clinical finding by its rarity and pathognomonic specificity \`IC(e) = -ln P(e)\`.
 4. **Validated Clinical Decision Rules & Sequential Active Inquiry**:
    - Computes Modified **HEART Pathway**, **Wells PE Criteria**, **CURB-65**, **ESI v4 Triage Level (1–5)**, and Shannon entropy reduction \`IG(S) = H(D) - E[H(D|S)]\` to recommend the highest-yield next clinical questions.
-5. **TypeSafe System One (\`jev-latest\`) & In-Browser OpenJev (\`Qwen3.5-4B\`)**:
-   - Evaluates 10 parallel typed primitives (\`choice\`, \`score\`, \`noul\`) in one \`POST /v1/systemone\` batch call, or runs **Qwen3.5-4B** (#1 top in-browser OpenJev model at 84.5% TypeSafe agreement) via \`@wllama/wllama\` 1-token direct option logit readout.
+5. **TypeSafe System One (\`jev-latest\`) & In-Browser OpenJev (\`MiniCPM5-2B\` Default)**:
+   - Evaluates 10 parallel typed primitives (\`choice\`, \`score\`, \`noul\`) in one \`POST /v1/systemone\` batch call, or runs **MiniCPM5-2B** (reliable fast-boot default) / **Qwen3.5-4B** via \`@wllama/wllama\` 1-token direct option logit readout.
 
 ## API Endpoints
 - \`GET http://${host}/api/catalog\` · Retrieve the 49 DDXPlus pathologies, 223 evidences, 6 organ system families, and 10 featured clinical presets.
@@ -80,6 +80,8 @@ export function createAppServer() {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, X-TypeSafe-Key, X-Engine-Mode');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless');
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
@@ -104,9 +106,9 @@ export function createAppServer() {
           {
             name: 'clinjev',
             description:
-              'Science-Baked Clinical Differential Diagnosis & Triage Studio powered by QMR-DT / Phrank Information Content, DDXPlus (49 Pathologies, 223 Evidences), and TypeSafe System One (jev-latest) + In-Browser OpenJev (Qwen3.5-4B)',
+              'Science-Baked Clinical Differential Diagnosis & Triage Studio powered by QMR-DT / Phrank Information Content, DDXPlus (49 Pathologies, 223 Evidences), and TypeSafe System One (jev-latest) + In-Browser OpenJev (MiniCPM5-2B / Qwen3.5-4B)',
             model: 'jev-latest',
-            inBrowserTopModel: 'openjev/qwen3.5-4b',
+            inBrowserTopModel: 'openjev/minicpm5-2b',
             sdk: '@typesafe-ai/sdk',
             endpoints: {
               catalog: '/api/catalog',
@@ -130,7 +132,7 @@ export function createAppServer() {
           engine: {
             provider: 'TypeSafe AI',
             model: 'jev-latest',
-            inBrowserDefault: 'openjev:qwen3.5-4b',
+            inBrowserDefault: 'openjev:minicpm5-2b',
             sdk: '@typesafe-ai/sdk v0.6.0',
             liveJevReady: hasApiKey
           },
@@ -155,6 +157,7 @@ export function createAppServer() {
         const telemetry = analyzePatientEncounter({
           evidences: parsed.evidences || parsed.presentCodes || [],
           absentEvidences: parsed.absentEvidences || parsed.absentCodes || [],
+          extractedFindings: parsed.extractedFindings || null,
           narrative: parsed.narrative || parsed.vignette || '',
           age: parsed.age ?? 45,
           sex: parsed.sex || 'F',
@@ -163,7 +166,9 @@ export function createAppServer() {
 
         const result = await classifySymptomsWithTypeSafe(telemetry, {
           caseId: parsed.caseId || 'live-encounter',
+          narrative: parsed.narrative || '',
           vignette: parsed.narrative || parsed.vignette || '',
+          extractedFindings: parsed.extractedFindings || null,
           apiKey,
           qmrOnly
         });

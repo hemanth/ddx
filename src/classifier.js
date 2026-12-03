@@ -5,7 +5,9 @@ import {
   CONDITIONS_CATALOG,
   EVIDENCES_CATALOG,
   OUT_OF_CATALOG_ID,
-  analyzePatientEncounter
+  analyzePatientEncounter,
+  computeClinicalEsiLevel,
+  resolveClinicalOrderSet
 } from '../public/symptom-matcher.js';
 
 function resolveApiKey() {
@@ -157,15 +159,15 @@ export function buildClinicalSystemOnePayload(telemetry, metadata = {}) {
         ecg_troponin_cath:
           '12-lead ECG, serial high-sensitivity cardiac troponins, and cardiology telemetry (ACS, Angina, Myocarditis, Pericarditis, Arrhythmia)',
         ctpa_chest_imaging:
-          'Chest radiograph (CXR), CT Pulmonary Angiography (CTPA), or thoracic ultrasound (PE, Pneumonia, Pneumothorax, Pulmonary Edema, Lung Neoplasm)',
+          'Chest radiograph (CXR), CT Pulmonary Angiography (CTPA), or thoracic ultrasound (PE, Pneumonia, Pneumothorax, Pulmonary Edema, TB, Lung Neoplasm)',
         airway_laryngoscopy_abg:
-          'Immediate airway stabilization, pulse oximetry, lateral neck/bronchodilator assessment, or direct laryngoscopy (Anaphylaxis, Epiglottitis, Croup, Asthma/COPD)',
+          'Immediate airway stabilization, IM Epinephrine (Anaphylaxis ONLY), or bronchodilator/steroid/laryngoscopy (Epiglottitis, Croup, Asthma/COPD; excludes benign URTI)',
         neuro_emg_lp_head_ct:
-          'Focused cranial/peripheral neurologic exam, lumbar puncture, electrodiagnostics (EMG/NCS), or acetylcholine receptor antibodies (GBS, Myasthenia, Dystonia, Cluster Headache)',
+          'Focused cranial/peripheral neurologic exam, lumbar puncture, electrodiagnostics (EMG/NCS), or acetylcholine receptor antibodies (GBS, Myasthenia, Dystonia, Cluster Headache; excludes Panic Attack)',
         gi_endoscopy_contrast_ct:
-          'Contrast esophagography / thoracoabdominal CT, hepatopancreatic labs, or clinical hernia/reflux evaluation (Boerhaave, Pancreatic Neoplasm, GERD, Inguinal Hernia)',
+          'Contrast esophagography / thoracoabdominal CT, hepatopancreatic labs, or clinical hernia/reflux evaluation (Boerhaave, Pancreatic Neoplasm, GERD, Inguinal Hernia; excludes Rib Fracture)',
         targeted_serology_cbc_outpatient:
-          'Targeted CBC/ferritin, viral/HIV/autoimmune serology, or symptomatic outpatient management (Anemia, HIV, Influenza, SLE, URTI, Sinusitis)'
+          'Outpatient supportive ENT/URTI, Panic Attack reassurance, Rib Fracture analgesia/CXR, VHF isolation (Ebola), or targeted CBC/serology (Anemia, HIV, Influenza, SLE, Pertussis)'
       }
     ),
 
@@ -256,7 +258,8 @@ export function evaluateLocalClinicalFallback(telemetry, payload) {
     4: 'esi_4_less_urgent',
     5: 'esi_5_non_urgent'
   };
-  const esiKey = esiMap[cdrs.estimatedEsiLevel] || 'esi_3_urgent';
+  const esiLevel = computeClinicalEsiLevel(top, cdrs);
+  const esiKey = esiMap[esiLevel] || 'esi_3_urgent';
   const esiProbs = {
     esi_1_resuscitation: 0.03,
     esi_2_emergent: 0.05,
@@ -266,17 +269,14 @@ export function evaluateLocalClinicalFallback(telemetry, payload) {
   };
   esiProbs[esiKey] = 0.8;
 
-  const workupBySys = {
-    cardiovascular: 'ecg_troponin_cath',
-    respiratory_pulmonary: 'ctpa_chest_imaging',
-    ent_upper_airway: 'airway_laryngoscopy_abg',
-    neurological_psychiatric: 'neuro_emg_lp_head_ct',
-    gastrointestinal_thoracic: 'gi_endoscopy_contrast_ct',
-    infectious_immunologic_hematologic: 'targeted_serology_cbc_outpatient'
-  };
-  let workupKey = workupBySys[top.organSystem] || 'targeted_serology_cbc_outpatient';
-  if (top.id === 'pulmonary_embolism') workupKey = 'ctpa_chest_imaging';
-  if (top.id === 'anaphylaxis') workupKey = 'airway_laryngoscopy_abg';
+  const orderSet = resolveClinicalOrderSet({
+    winner: top,
+    cdrs,
+    esiLevel,
+    telemetry,
+    evidences: telemetry.normalizedFeatures?.featureTokens || []
+  });
+  const workupKey = orderSet.systemOnePathway || 'targeted_serology_cbc_outpatient';
 
   const workupProbs = {
     ecg_troponin_cath: 0.04,
@@ -364,19 +364,502 @@ export function evaluateLocalClinicalFallback(telemetry, payload) {
   };
 }
 
+const EXTRACTION_CHUNK_SIZE = 45;
+const PAIN_SITE_CHUNK_SIZE = 55;
+const GATED_RASH_CHILDREN = ['E_130', 'E_131', 'E_132', 'E_133', 'E_134', 'E_135', 'E_136'];
+const GATED_PAIN_CHILDREN = ['E_54', 'E_56', 'E_57', 'E_58', 'E_59'];
+const GATED_EDEMA_CHILDREN = ['E_152'];
+
+function chunkEntries(entries, size) {
+  const chunks = [];
+  for (let i = 0; i < entries.length; i += size) {
+    chunks.push(entries.slice(i, i + size));
+  }
+  return chunks;
+}
+
+/**
+ * Semantic System One (`jev-latest`) extraction of structured DDXPlus findings from free-text clinical notes.
+ * Runs batched `choice` calls over all 223 evidences + conditional batched `E_55`/`E_152` `noul` localization.
+ * Zero regexes or static synonym tables.
+ */
+export async function extractClinicalFindingsWithTypeSafe(
+  client,
+  { narrative = '', age = 45, sex = 'F', model = 'jev-latest', chunkSize = EXTRACTION_CHUNK_SIZE } = {}
+) {
+  const cleanNarrative = String(narrative || '').trim();
+  if (!client || !cleanNarrative) return null;
+
+  const startedAt = performance.now();
+  const state = {
+    clinical_note: cleanNarrative,
+    patient_demographics: {
+      age: Number(age) || 45,
+      sex: String(sex || 'F').toUpperCase().startsWith('M') ? 'M' : 'F'
+    }
+  };
+
+  // Pass 1: Batched parallel choice() across all 223 EVIDENCES_CATALOG entries
+  const catalogEntries = Object.values(EVIDENCES_CATALOG);
+  const batches = chunkEntries(catalogEntries, chunkSize);
+
+  const batchResponses = await Promise.all(
+    batches.map((batch) => {
+      const questions = {};
+      for (const ev of batch) {
+        questions[ev.code] = choice(
+          `In the clinical note, is "${ev.label}" (${ev.question}) present, explicitly denied/absent, or not mentioned?`,
+          {
+            present: 'Affirmed or clearly present in the note',
+            absent: 'Explicitly denied or ruled out in the note',
+            not_mentioned: 'Not mentioned or unclear'
+          }
+        );
+      }
+      return client.systemOne({ model, state, questions });
+    })
+  );
+
+  let usedModel = model;
+  const presentMap = new Map();
+  const absentMap = new Map();
+
+  for (const resp of batchResponses) {
+    if (resp?.model) usedModel = resp.model;
+    const answers = resp?.answers || resp || {};
+    for (const [code, ans] of Object.entries(answers)) {
+      const ev = EVIDENCES_CATALOG[code];
+      if (!ev || !ans) continue;
+      if (ans.choice === 'present') {
+        const conf = Number(ans.probabilities?.present ?? ans.confidence ?? 0);
+        if (conf >= 0.55) {
+          presentMap.set(code, {
+            code,
+            baseCode: code,
+            label: ev.label,
+            confidence: Number(conf.toFixed(3)),
+            source: 'jev_system_one'
+          });
+        }
+      } else if (ans.choice === 'absent') {
+        const conf = Number(ans.probabilities?.absent ?? ans.confidence ?? 0);
+        if (conf >= 0.55) {
+          absentMap.set(code, {
+            code,
+            baseCode: code,
+            label: ev.label,
+            confidence: Number(conf.toFixed(3)),
+            source: 'jev_system_one'
+          });
+        }
+      }
+    }
+  }
+
+  // Pass-1 Child-Attribute Gating: suppress orphan child attributes when parent is absent/denied
+  if (!presentMap.has('E_129') || absentMap.has('E_129')) {
+    for (const c of GATED_RASH_CHILDREN) presentMap.delete(c);
+  }
+  if (!presentMap.has('E_151') || absentMap.has('E_151')) {
+    for (const c of GATED_EDEMA_CHILDREN) presentMap.delete(c);
+  }
+  if (!presentMap.has('E_53') || absentMap.has('E_53')) {
+    for (const c of GATED_PAIN_CHILDREN) presentMap.delete(c);
+    if (absentMap.has('E_53')) presentMap.delete('E_55');
+  }
+
+  // Pass 2A: Conditional batched noul() anatomical pain localization (E_55)
+  if ((presentMap.has('E_53') || presentMap.has('E_55')) && !absentMap.has('E_53')) {
+    if (!presentMap.has('E_53') && EVIDENCES_CATALOG.E_53) {
+      presentMap.set('E_53', {
+        code: 'E_53',
+        baseCode: 'E_53',
+        label: EVIDENCES_CATALOG.E_53.label,
+        confidence: 0.9,
+        source: 'jev_system_one'
+      });
+    }
+    const e55Entries = Object.entries(EVIDENCES_CATALOG.E_55?.values || {}).filter(([v]) => v !== 'V_123');
+    const siteBatches = chunkEntries(e55Entries, PAIN_SITE_CHUNK_SIZE);
+    const siteResponses = await Promise.all(
+      siteBatches.map((batch) => {
+        const questions = {};
+        for (const [vCode, vLabel] of batch) {
+          questions[vCode] = noul(`Could the pain described in the clinical note localize anatomically to "${vLabel}"?`);
+        }
+        return client.systemOne({ model, state, questions });
+      })
+    );
+
+    const matchedSites = [];
+    for (const resp of siteResponses) {
+      if (resp?.model) usedModel = resp.model;
+      const answers = resp?.answers || resp || {};
+      for (const [vCode, ans] of Object.entries(answers)) {
+        const scoreVal = Number(ans?.noul ?? 0);
+        const vLabel = EVIDENCES_CATALOG.E_55?.values?.[vCode];
+        if (vLabel && scoreVal >= 0.7) {
+          matchedSites.push({
+            code: `E_55_@_${vCode}`,
+            baseCode: 'E_55',
+            label: vLabel,
+            confidence: Number(scoreVal.toFixed(3)),
+            source: 'jev_system_one'
+          });
+        }
+      }
+    }
+    matchedSites.sort((a, b) => b.confidence - a.confidence);
+    for (const site of matchedSites.slice(0, 6)) {
+      presentMap.set(site.code, site);
+    }
+  }
+
+  // Pass 2B: Conditional batched noul() swelling localization (E_152) if localized edema (E_151) present
+  if (presentMap.has('E_151') && !absentMap.has('E_151') && EVIDENCES_CATALOG.E_152?.values) {
+    const e152Entries = Object.entries(EVIDENCES_CATALOG.E_152.values).filter(([v]) => v !== 'V_123');
+    const swellBatches = chunkEntries(e152Entries, PAIN_SITE_CHUNK_SIZE);
+    const swellResponses = await Promise.all(
+      swellBatches.map((batch) => {
+        const questions = {};
+        for (const [vCode, vLabel] of batch) {
+          questions[vCode] = noul(`Could the swelling or edema described in the clinical note be located at "${vLabel}"?`);
+        }
+        return client.systemOne({ model, state, questions });
+      })
+    );
+    const matchedSwell = [];
+    for (const resp of swellResponses) {
+      const answers = resp?.answers || resp || {};
+      for (const [vCode, ans] of Object.entries(answers)) {
+        const scoreVal = Number(ans?.noul ?? 0);
+        const vLabel = EVIDENCES_CATALOG.E_152.values[vCode];
+        if (vLabel && scoreVal >= 0.7) {
+          matchedSwell.push({
+            code: `E_152_@_${vCode}`,
+            baseCode: 'E_152',
+            label: vLabel,
+            confidence: Number(scoreVal.toFixed(3)),
+            source: 'jev_system_one'
+          });
+        }
+      }
+    }
+    matchedSwell.sort((a, b) => b.confidence - a.confidence);
+    for (const sw of matchedSwell.slice(0, 4)) {
+      presentMap.set(sw.code, sw);
+    }
+  }
+
+  const present = [];
+  const antecedents = [];
+  for (const item of presentMap.values()) {
+    if (EVIDENCES_CATALOG[item.baseCode]?.isAntecedent) {
+      antecedents.push(item);
+    } else {
+      present.push(item);
+    }
+  }
+  const absent = [...absentMap.values()];
+
+  return {
+    present,
+    absent,
+    antecedents,
+    extractionMethod: 'jev_system_one',
+    model: usedModel,
+    latencyMs: Math.round(performance.now() - startedAt)
+  };
+}
+
+function reconstructStructuredEvidences(patientInput, extractedFindings = null) {
+  const presentMap = new Map();
+  const absentMap = new Map();
+
+  const getCode = (item) => (typeof item === 'string' ? item.trim() : String(item?.code || '').trim());
+  const getBase = (code) => code.split('_@_')[0];
+
+  const summaryMetaByBase = new Map();
+  for (const item of [
+    ...(patientInput?.evidenceSummary?.topInformationContentFindings || []),
+    ...(patientInput?.evidenceSummary?.activeAntecedents || []),
+    ...(patientInput?.evidenceSummary?.absentFindings || [])
+  ]) {
+    if (item?.code && !summaryMetaByBase.has(item.code)) {
+      summaryMetaByBase.set(item.code, {
+        source: item.source || 'chart',
+        ...(item.span != null ? { span: item.span } : {}),
+        ...(item.confidence != null ? { confidence: item.confidence } : {})
+      });
+    }
+  }
+
+  const addPresent = (item) => {
+    if (!item) return;
+    const code = getCode(item);
+    if (!code) return;
+    const base = getBase(code);
+    if (code.includes('_@_') && EVIDENCES_CATALOG[base]?.dataType === 'C') {
+      const prefix = `${base}_@_`;
+      for (const existingKey of [...presentMap.keys()]) {
+        if (existingKey.startsWith(prefix)) {
+          presentMap.delete(existingKey);
+        }
+      }
+    }
+    if (presentMap.has(code)) return;
+    presentMap.set(code, item);
+  };
+  const addAbsent = (item) => {
+    if (!item) return;
+    const code = getCode(item);
+    if (!code || absentMap.has(code)) return;
+    absentMap.set(code, item);
+  };
+
+  const explicitAbsentItems = [...(patientInput?.absentEvidences || []), ...(patientInput?.absentCodes || [])];
+  const explicitPresentItems = [...(patientInput?.evidences || []), ...(patientInput?.presentCodes || [])];
+
+  const explicitAbsentBases = new Set();
+  for (const item of explicitAbsentItems) {
+    const code = getCode(item);
+    if (!code) continue;
+    const base = getBase(code);
+    if (!base) continue;
+    explicitAbsentBases.add(base);
+    addAbsent(item);
+  }
+
+  const explicitPresentBases = new Set();
+  const explicitScalarValuedBases = new Set();
+  const clearedBases = new Set();
+  let explicitClearedTravel = false;
+  for (const item of explicitPresentItems) {
+    const code = getCode(item);
+    if (!code) continue;
+    const base = getBase(code);
+    if (!base || explicitAbsentBases.has(base)) continue;
+    if (code === 'E_204_@_V_10') {
+      for (const existingKey of [...presentMap.keys()]) {
+        if (existingKey === 'E_204' || existingKey.startsWith('E_204_@_')) {
+          presentMap.delete(existingKey);
+        }
+      }
+      explicitPresentBases.delete('E_204');
+      explicitScalarValuedBases.delete('E_204');
+      clearedBases.add('E_204');
+      explicitClearedTravel = true;
+      continue;
+    }
+    if (clearedBases.has(base)) {
+      clearedBases.delete(base);
+      if (base === 'E_204') explicitClearedTravel = false;
+    }
+    explicitPresentBases.add(base);
+    if (code.includes('_@_') && EVIDENCES_CATALOG[base]?.dataType === 'C') {
+      explicitScalarValuedBases.add(base);
+    }
+    addPresent(item);
+  }
+
+  const supersededScalarBases = new Set();
+  const normalizedExtracted = Array.isArray(extractedFindings)
+    ? { present: extractedFindings, absent: [], antecedents: [] }
+    : extractedFindings;
+  if (normalizedExtracted) {
+    for (const item of [
+      ...(normalizedExtracted.present || []),
+      ...(normalizedExtracted.antecedents || [])
+    ]) {
+      const code = getCode(item);
+      if (!code) continue;
+      const base = getBase(code);
+      if (!base || explicitAbsentBases.has(base)) continue;
+      if (code === 'E_204_@_V_10') {
+        if (!explicitPresentBases.has('E_204') && !explicitClearedTravel) {
+          clearedBases.add('E_204');
+          supersededScalarBases.delete('E_204');
+        }
+        continue;
+      }
+      if (clearedBases.has(base)) continue;
+      if (
+        code.includes('_@_') &&
+        EVIDENCES_CATALOG[base]?.dataType === 'C' &&
+        !explicitScalarValuedBases.has(base)
+      ) {
+        supersededScalarBases.add(base);
+      }
+    }
+  }
+
+  if (Array.isArray(patientInput?.normalizedFeatures?.featureTokens)) {
+    for (const tok of patientInput.normalizedFeatures.featureTokens) {
+      const code = getCode(tok);
+      if (!code) continue;
+      const base = getBase(code);
+      if (!base || explicitAbsentBases.has(base) || clearedBases.has(base)) continue;
+      if (code.includes('_@_') && (explicitScalarValuedBases.has(base) || supersededScalarBases.has(base))) continue;
+      if (typeof tok === 'string') {
+        const prov = summaryMetaByBase.get(base);
+        addPresent(prov ? { code, ...prov } : code);
+      } else {
+        addPresent(tok);
+      }
+    }
+  } else if (patientInput?.evidenceSummary) {
+    const summaryPresent = [
+      ...(patientInput.evidenceSummary.topInformationContentFindings || []),
+      ...(patientInput.evidenceSummary.activeAntecedents || [])
+    ];
+    for (const item of summaryPresent) {
+      if (!item?.code) continue;
+      const itemCode = String(item.code).trim();
+      const base = getBase(itemCode);
+      if (!base || explicitAbsentBases.has(base) || clearedBases.has(base)) continue;
+      if (itemCode.includes('_@_') && (explicitScalarValuedBases.has(base) || supersededScalarBases.has(base))) continue;
+      const baseMeta = {
+        code: itemCode,
+        source: item.source || 'chart',
+        ...(item.span != null ? { span: item.span } : {}),
+        ...(item.confidence != null ? { confidence: item.confidence } : {})
+      };
+      addPresent(baseMeta);
+      if (
+        Array.isArray(item.details) &&
+        item.details.length > 0 &&
+        !explicitScalarValuedBases.has(base) &&
+        !supersededScalarBases.has(base)
+      ) {
+        const evMeta = EVIDENCES_CATALOG[base];
+        for (const detail of item.details) {
+          if (evMeta?.dataType === 'C' && (detail === 'low' || detail === 'mod' || detail === 'high')) {
+            addPresent({ ...baseMeta, code: `${base}_@_${detail}` });
+            continue;
+          }
+          if (evMeta?.values) {
+            const match = Object.entries(evMeta.values).find(([, label]) => label === detail);
+            if (match) {
+              addPresent({ ...baseMeta, code: `${base}_@_${match[0]}` });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(patientInput?.normalizedFeatures?.absentCodes)) {
+    for (const codeItem of patientInput.normalizedFeatures.absentCodes) {
+      const code = getCode(codeItem);
+      if (!code) continue;
+      const base = getBase(code);
+      if (!base || explicitPresentBases.has(base) || clearedBases.has(base)) continue;
+      if (typeof codeItem === 'string') {
+        const prov = summaryMetaByBase.get(base);
+        addAbsent(prov ? { code, ...prov } : code);
+      } else {
+        addAbsent(codeItem);
+      }
+    }
+  } else if (patientInput?.evidenceSummary?.absentFindings) {
+    for (const item of patientInput.evidenceSummary.absentFindings) {
+      if (!item?.code) continue;
+      const itemCode = String(item.code).trim();
+      const base = getBase(itemCode);
+      if (!base || explicitPresentBases.has(base) || clearedBases.has(base)) continue;
+      addAbsent({
+        code: itemCode,
+        source: item.source || 'chart',
+        ...(item.span != null ? { span: item.span } : {}),
+        ...(item.confidence != null ? { confidence: item.confidence } : {})
+      });
+    }
+  }
+
+  const evidences = [...presentMap.values()];
+  if (explicitClearedTravel && clearedBases.has('E_204') && !explicitAbsentBases.has('E_204')) {
+    evidences.push('E_204_@_V_10');
+  }
+
+  return {
+    evidences,
+    absentEvidences: [...absentMap.values()]
+  };
+}
+
 /**
  * Full hybrid clinical classification pipeline:
+ * Stage 0 (when free-text note provided): TypeSafe System One (`jev-latest`) semantic finding extraction (zero regex)
  * Stage 1: Deterministic QMR-DT + Phrank IC + Clinical Decision Rules over 49 DDXPlus pathologies
  * Stage 2: TypeSafe System One (`jev-latest`) 10-question parallel judgment + Hierarchical Beam
  */
 export async function classifySymptomsWithTypeSafe(patientInput, options = {}) {
   const startedAt = performance.now();
-  const telemetry = patientInput.differentialShortlist
-    ? patientInput
-    : analyzePatientEncounter(patientInput);
+  const { client, keySource } = options.qmrOnly
+    ? { client: null, keySource: 'qmr-only' }
+    : options.client
+      ? { client: options.client, keySource: options.keySource || 'injected-client' }
+      : getTypeSafeClient(options.apiKey);
 
-  const payload = buildClinicalSystemOnePayload(telemetry, options);
-  const { client, keySource } = options.qmrOnly ? { client: null, keySource: 'qmr-only' } : getTypeSafeClient(options.apiKey);
+  const isPrecomputedTelemetry = Boolean(patientInput?.differentialShortlist);
+  const hasExplicitOverrides = Boolean(
+    (patientInput?.evidences?.length || 0) > 0 ||
+      (patientInput?.presentCodes?.length || 0) > 0 ||
+      (patientInput?.absentEvidences?.length || 0) > 0 ||
+      (patientInput?.absentCodes?.length || 0) > 0
+  );
+  const hasExplicitStructuredCodes = Boolean(
+    hasExplicitOverrides ||
+      (patientInput?.evidenceSummary?.distinctBaseEvidences || 0) > 0 ||
+      (patientInput?.evidenceSummary?.absentFindingCount || 0) > 0
+  );
+
+  const inputNarrative = String(
+    patientInput?.narrative ||
+      options.narrative ||
+      (!hasExplicitStructuredCodes ? options.vignette || patientInput?.vignette || '' : '')
+  ).trim();
+
+  let extractedFindings = patientInput?.extractedFindings || options.extractedFindings || null;
+  let extractionError = null;
+
+  if (!extractedFindings && inputNarrative && client && !options.qmrOnly) {
+    try {
+      extractedFindings = await extractClinicalFindingsWithTypeSafe(client, {
+        narrative: inputNarrative,
+        age: patientInput?.age ?? patientInput?.patientDemographics?.age ?? 45,
+        sex: patientInput?.sex ?? patientInput?.patientDemographics?.sex ?? 'F',
+        model: options.model || 'jev-latest'
+      });
+    } catch (err) {
+      extractionError = err?.message || String(err);
+    }
+  }
+
+  let telemetry;
+  if (isPrecomputedTelemetry && !extractedFindings && !hasExplicitOverrides) {
+    telemetry = patientInput;
+  } else if (isPrecomputedTelemetry && (extractedFindings || hasExplicitOverrides)) {
+    const reconstructed = reconstructStructuredEvidences(patientInput, extractedFindings);
+    telemetry = analyzePatientEncounter({
+      evidences: reconstructed.evidences,
+      absentEvidences: reconstructed.absentEvidences,
+      extractedFindings,
+      age: patientInput?.age ?? patientInput?.patientDemographics?.age ?? 45,
+      sex: patientInput?.sex ?? patientInput?.patientDemographics?.sex ?? 'F',
+      ...(patientInput?.completeness !== undefined ? { completeness: patientInput.completeness } : {})
+    });
+  } else {
+    telemetry = analyzePatientEncounter({
+      ...patientInput,
+      extractedFindings
+    });
+  }
+
+  const payload = buildClinicalSystemOnePayload(telemetry, {
+    ...options,
+    vignette: options.vignette || options.narrative || patientInput?.narrative || patientInput?.vignette || null
+  });
 
   let rawAnswers = null;
   let modelUsed = 'qmr-dt-bayesian-local';
@@ -430,10 +913,26 @@ export async function classifySymptomsWithTypeSafe(patientInput, options = {}) {
   const winner = rankedCandidates[0];
   const runnerUp = rankedCandidates[1] || winner;
 
-  // Confidence-Gated Clinical Triage Routing
+  // Confidence-Gated Clinical Triage Routing & Order-Set Resolution
+  const cdrs = telemetry.clinicalDecisionRules;
+  const esiLevel = computeClinicalEsiLevel(winner, cdrs);
+  const esiMap = {
+    1: 'esi_1_resuscitation',
+    2: 'esi_2_emergent',
+    3: 'esi_3_urgent',
+    4: 'esi_4_less_urgent',
+    5: 'esi_5_non_urgent'
+  };
+  const orderSet = resolveClinicalOrderSet({
+    winner,
+    cdrs,
+    esiLevel,
+    telemetry,
+    evidences: telemetry.normalizedFeatures?.featureTokens || []
+  });
   const primaryConfidence = Number((diagChoice?.confidence ?? 0.85).toFixed(3));
   let routingGate = 'AUTO_VERIFIED_DIFFERENTIAL';
-  if (winner.ddxSeverity <= 2 || rawAnswers.red_flag_emergency_present?.noul >= 0.7) {
+  if (winner.ddxSeverity <= 2 || cdrs?.hasCriticalRedFlag || rawAnswers.red_flag_emergency_present?.noul >= 0.7) {
     routingGate = 'RED_FLAG_EMERGENCY_ESCALATION';
   } else if (primaryConfidence < 0.65 || telemetry.activeInquiry.differentialEntropyBits > 1.85) {
     routingGate = 'ACTIVE_INQUIRY_REQUIRED';
@@ -448,14 +947,23 @@ export async function classifySymptomsWithTypeSafe(patientInput, options = {}) {
       latencyMs,
       usage
     },
+    extractedFindings,
+    extraction: {
+      method: extractedFindings?.extractionMethod || (extractedFindings ? 'pre_extracted' : 'structured_only'),
+      latencyMs: extractedFindings?.latencyMs ?? 0,
+      presentCount: (extractedFindings?.present?.length || 0) + (extractedFindings?.antecedents?.length || 0),
+      absentCount: extractedFindings?.absent?.length || 0,
+      ...(extractionError ? { error: extractionError } : {})
+    },
     winner,
     runnerUp,
     rankedCandidates,
     routing: {
       gate: routingGate,
-      esiLevel: telemetry.clinicalDecisionRules.estimatedEsiLevel,
-      esiChoice: rawAnswers.esi_triage_tier?.choice,
-      workupPathway: rawAnswers.diagnostic_workup_pathway?.choice,
+      esiLevel,
+      esiChoice: esiMap[esiLevel] || rawAnswers.esi_triage_tier?.choice,
+      workupPathway: orderSet.workupPathway,
+      systemOnePathway: orderSet.systemOnePathway,
       primaryConfidence,
       hierarchicalBeamScore: winner.hierarchicalBeamScore,
       differentialEntropyBits: telemetry.activeInquiry.differentialEntropyBits,
@@ -463,6 +971,7 @@ export async function classifySymptomsWithTypeSafe(patientInput, options = {}) {
         ? `TypeSafe System One (${modelUsed}) evaluated 10 clinical primitives in ${latencyMs}ms. Leading diagnosis: ${winner.name} (${winner.icd10}) with P=${(winner.probability * 100).toFixed(1)}% and hierarchical beam √(P(System)×P(Dx))=${winner.hierarchicalBeamScore.toFixed(3)}.`
         : `Evaluated via QMR-DT Bipartite Bayesian Network + Phrank Information Content (${latencyMs}ms). Leading diagnosis: ${winner.name} (${winner.icd10}).`
     },
+    orderSet,
     telemetry,
     primitives: {
       choices: {

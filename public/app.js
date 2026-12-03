@@ -6,23 +6,42 @@ import {
   DOCTOR_ROS_GROUPS,
   CLINICAL_ORDER_SETS,
   getClinicianLabel,
-  classifyInBrowserQmr
-} from './clinical-browser-engine.js?v=3';
+  classifyInBrowserQmr,
+  DEFAULT_OPENJEV_MODEL_ID,
+  loadOpenJevModel,
+  extractClinicalFindingsInBrowser,
+  evaluateClinicalStateInBrowser,
+  mergeOpenJevEvaluation,
+  getLoadedOpenJevModelId,
+  resetOpenJevWorker,
+  computeClinicalEsiLevel,
+  resolveClinicalOrderSet
+} from './clinical-browser-engine.js?v=5';
 
 let currentClassification = null;
 let activeEvidences = [];
 let absentEvidences = [];
-let activeCaseId = 'ddx-01-possible_nstemi_stemi';
+let activeCaseId = 'ddx-01-anaphylaxis';
 let activeRosTab = 'charted';
 let hasLocalBackend = false;
 let revealTimers = [];
 let narrativeDebounceTimer = null;
+let chartOpenJevTimer = null;
 
-// OpenJev In-Browser Wllama Worker state (#1 Top Model: qwen3.5-4b)
-let openjevWorker = null;
-let openjevLoadedModel = null;
-let openjevLoadingModel = null;
-let openjevPendingEvalResolve = null;
+// Provenance, Clinician Overrides & Order Checklist State
+const evidenceSources = new Map(); // baseCode -> 'hpi_system_one' | 'manual' | 'preset'
+const tokenSources = new Map(); // exactToken -> 'hpi_system_one' | 'manual' | 'preset'
+const manualOverrides = new Map(); // baseCode -> 'present' | 'absent' | 'removed'
+const checkedOrderState = new Map(); // orderText -> boolean
+
+// Single-flight OpenJev In-Browser System One Queue State (Default: minicpm5-2b)
+let openjevLoadingModelId = null;
+let openjevQueueRunning = false;
+let openjevQueuedTask = null;
+let encounterRunSeq = 0;
+let lastExtractedSignature = null;
+let lastExtractedFindings = null;
+let encounterIsInitialBootPreset = false;
 
 const presetPillsEl = document.getElementById('preset-pills');
 const activeCaseBadge = document.getElementById('active-case-id-badge');
@@ -87,7 +106,7 @@ function isOpenJevSelected() {
 
 function getSelectedOpenJevModelId() {
   const val = String(engineModeSelect?.value || '');
-  return val.startsWith('openjev:') ? val.slice('openjev:'.length) : 'qwen3.5-4b';
+  return val.startsWith('openjev:') ? val.slice('openjev:'.length) : DEFAULT_OPENJEV_MODEL_ID;
 }
 
 function updateApiKeyBadge() {
@@ -119,8 +138,13 @@ function syncEngineModeUI() {
   if (openjevControls) openjevControls.style.display = openJev ? 'flex' : 'none';
   if (openJev && loadOpenjevLabel) {
     const mid = getSelectedOpenJevModelId();
-    loadOpenjevLabel.textContent =
-      openjevLoadedModel === mid ? `${mid.toUpperCase()} Ready` : `Load & Run ${mid.toUpperCase()} In-Browser`;
+    if (getLoadedOpenJevModelId() === mid) {
+      loadOpenjevLabel.textContent = `${mid.toUpperCase()} Ready`;
+    } else if (openjevLoadingModelId === mid) {
+      loadOpenjevLabel.textContent = `Loading ${mid.toUpperCase()}...`;
+    } else {
+      loadOpenjevLabel.textContent = `Load & Run ${mid.toUpperCase()} In-Browser`;
+    }
   }
 }
 
@@ -131,7 +155,7 @@ btnModeCloud?.addEventListener('click', () => {
 
 btnModeOpenjev?.addEventListener('click', () => {
   if (engineModeSelect && !isOpenJevSelected()) {
-    engineModeSelect.value = 'openjev:qwen3.5-4b';
+    engineModeSelect.value = `openjev:${DEFAULT_OPENJEV_MODEL_ID}`;
   }
   syncEngineModeUI();
 });
@@ -169,157 +193,122 @@ btnClearApiKey?.addEventListener('click', () => {
   updateApiKeyBadge();
 });
 
-function ensureOpenJevWorker() {
-  if (openjevWorker) return openjevWorker;
-  openjevWorker = new Worker('./openjev-worker.js?v=3', { type: 'module' });
+async function triggerOpenJevLoad(modelId = getSelectedOpenJevModelId(), { supersede = false } = {}) {
+  if (getLoadedOpenJevModelId() === modelId) {
+    syncEngineModeUI();
+    return { modelId, cached: true, warmupMs: 0 };
+  }
+  if (supersede && openjevLoadingModelId && openjevLoadingModelId !== modelId) {
+    resetOpenJevWorker();
+    openjevLoadingModelId = null;
+  }
+  if (openjevLoadingModelId === modelId) {
+    return loadOpenJevModel(modelId);
+  }
+
+  openjevLoadingModelId = modelId;
   const headerStatusEl = document.getElementById('engine-status-text');
-  openjevWorker.addEventListener('message', ({ data }) => {
-    if (data.type === 'loading') {
-      if (openjevStatusText) openjevStatusText.textContent = data.message;
-      if (loadOpenjevLabel) loadOpenjevLabel.textContent = 'Loading...';
-      if (headerStatusEl) headerStatusEl.textContent = `OPENJEV · LOADING ${getSelectedOpenJevModelId().toUpperCase()}`;
-    } else if (data.type === 'progress') {
-      if (openjevStatusText) openjevStatusText.textContent = data.text;
-      if (headerStatusEl && typeof data.percent === 'number') {
-        headerStatusEl.textContent = `OPENJEV · ${data.percent}%`;
+  if (openjevStatusText) openjevStatusText.textContent = `Initializing ${modelId.toUpperCase()} in WebAssembly...`;
+  if (loadOpenjevLabel) loadOpenjevLabel.textContent = 'Loading...';
+  if (headerStatusEl) headerStatusEl.textContent = `OPENJEV · LOADING ${modelId.toUpperCase()}`;
+
+  try {
+    const info = await loadOpenJevModel(modelId, (evt) => {
+      if (openjevLoadingModelId !== modelId) return;
+      if (evt.type === 'loading' && openjevStatusText) openjevStatusText.textContent = evt.message;
+      if (evt.type === 'progress') {
+        if (openjevStatusText && evt.text) openjevStatusText.textContent = evt.text;
+        if (headerStatusEl && typeof evt.percent === 'number') {
+          headerStatusEl.textContent = `OPENJEV · ${evt.percent}%`;
+        }
       }
-    } else if (data.type === 'ready') {
-      openjevLoadedModel = data.modelId;
-      openjevLoadingModel = null;
-      if (openjevStatusText) {
-        openjevStatusText.textContent = `${data.modelName} Ready (warmup ${data.warmupMs}ms · 1-token direct logit readout)`;
-      }
-      if (loadOpenjevLabel) loadOpenjevLabel.textContent = `${data.modelName} Loaded`;
-      if (headerStatusEl) {
-        headerStatusEl.textContent = `OPENJEV ${data.modelId.toUpperCase()} · READY`;
-      }
-      if (currentClassification) {
-        applyOpenJevToClassification(currentClassification);
-      }
-    } else if (data.type === 'evaluated') {
-      if (openjevPendingEvalResolve) {
-        openjevPendingEvalResolve(data);
-        openjevPendingEvalResolve = null;
-      }
-    } else if (data.type === 'error') {
-      openjevLoadingModel = null;
-      if (openjevStatusText) openjevStatusText.textContent = `OpenJev Error: ${data.message}`;
-      if (loadOpenjevLabel) loadOpenjevLabel.textContent = 'Retry Load Model';
-      if (openjevPendingEvalResolve) {
-        openjevPendingEvalResolve(null);
-        openjevPendingEvalResolve = null;
-      }
+    });
+    if (openjevLoadingModelId === modelId) {
+      openjevLoadingModelId = null;
     }
-  });
-  return openjevWorker;
+    if (getLoadedOpenJevModelId() === modelId) {
+      if (openjevStatusText) {
+        openjevStatusText.textContent = `${info.modelName || modelId} Ready (warmup ${info.warmupMs ?? 0}ms · System One ready)`;
+      }
+      if (headerStatusEl) {
+        headerStatusEl.textContent = `OPENJEV ${modelId.toUpperCase()} · READY`;
+      }
+      syncEngineModeUI();
+    }
+    return info;
+  } catch (err) {
+    if (openjevLoadingModelId === modelId) {
+      openjevLoadingModelId = null;
+    }
+    if (err?.superseded || /superseded/i.test(err?.message || '')) {
+      return null;
+    }
+    if (openjevStatusText) openjevStatusText.textContent = `OpenJev Error: ${err?.message || err}`;
+    if (loadOpenjevLabel) loadOpenjevLabel.textContent = 'Retry Load Model';
+    return null;
+  }
 }
 
-function triggerOpenJevLoad(modelId = getSelectedOpenJevModelId()) {
-  if (openjevLoadedModel === modelId || openjevLoadingModel === modelId) return;
-  openjevLoadingModel = modelId;
-  const worker = ensureOpenJevWorker();
-  worker.postMessage({ type: 'load', modelId });
-}
-
-btnLoadOpenjev?.addEventListener('click', () => {
+btnLoadOpenjev?.addEventListener('click', async () => {
   const mid = getSelectedOpenJevModelId();
-  if (openjevLoadedModel === mid && currentClassification) {
-    applyOpenJevToClassification(currentClassification);
-  } else {
-    triggerOpenJevLoad(mid);
+  const wasLoaded = getLoadedOpenJevModelId() === mid;
+  const info = await triggerOpenJevLoad(mid, { supersede: true });
+  if ((wasLoaded || info) && currentClassification && !encounterIsInitialBootPreset && getLoadedOpenJevModelId() === mid) {
+    const cleanNarrative = (narrativeInput?.value || '').trim();
+    const rawAge = parseInt(ageInput?.value || '45', 10);
+    const age = Number.isFinite(rawAge) && rawAge > 0 ? Math.min(105, rawAge) : 45;
+    const sex = sexSelect?.value || 'F';
+    const hasAnyInput =
+      activeEvidences.some((e) => e !== 'E_204_@_V_10') ||
+      absentEvidences.length > 0 ||
+      Boolean(cleanNarrative);
+    if (!hasAnyInput) return;
+    const sig = `${cleanNarrative}::${age}::${sex}`;
+    openjevQueuedTask = {
+      seq: encounterRunSeq,
+      narrative: cleanNarrative,
+      age,
+      sex,
+      caseId: activeCaseId,
+      needsExtract: Boolean(cleanNarrative) && sig !== lastExtractedSignature
+    };
+    drainOpenJevQueue();
   }
 });
 
-async function applyOpenJevToClassification(data) {
-  if (!isOpenJevSelected() && engineModeSelect) {
-    engineModeSelect.value = 'openjev:qwen3.5-4b';
-    syncEngineModeUI();
-  }
-  const targetModelId = getSelectedOpenJevModelId();
-  const worker = ensureOpenJevWorker();
-
-  if (openjevLoadedModel !== targetModelId) {
-    if (openjevStatusText) {
-      openjevStatusText.textContent = `Auto-loading ${targetModelId} (#1 top in-browser Jev model) via WebAssembly...`;
-    }
-    triggerOpenJevLoad(targetModelId);
-    return data;
-  }
+async function applyOpenJevToClassification(
+  data,
+  targetModelId = getSelectedOpenJevModelId(),
+  expectedSeq = encounterRunSeq
+) {
+  if (!data) return data;
+  if (!isOpenJevSelected() || getLoadedOpenJevModelId() !== targetModelId) return data;
 
   if (openjevStatusText) {
-    openjevStatusText.textContent = `Running ${targetModelId} 1-token direct logit readout over ${data.rankedCandidates.length} candidates...`;
+    openjevStatusText.textContent = `Running ${targetModelId} 10-primitive direct logit readout over ${data.rankedCandidates.length} candidates...`;
   }
 
-  const evalRes = await new Promise((resolve) => {
-    openjevPendingEvalResolve = resolve;
-    worker.postMessage({
-      type: 'evaluate',
-      payload: {
-        state: data.systemOneInspector.state,
-        candidates: data.rankedCandidates,
-        organSystems: ORGAN_SYSTEM_FAMILIES
-      }
-    });
+  const evalRes = await evaluateClinicalStateInBrowser({
+    state: data.systemOneInspector.state,
+    candidates: data.rankedCandidates,
+    organSystems: ORGAN_SYSTEM_FAMILIES,
+    questions: data.systemOneInspector.questions,
+    modelId: targetModelId
   });
 
   if (!evalRes) return data;
-
-  data.engine = {
-    provider: 'OpenJev In-Browser (openjev.com)',
-    model: evalRes.model,
-    liveApi: true,
-    keySource: 'openjev-browser-wllama',
-    latencyMs: evalRes.latencyMs,
-    usage: { input_tokens: evalRes.inputTokens, output_tokens: evalRes.readouts }
-  };
-
-  data.primitives.choices.primary_diagnosis = {
-    type: 'choice',
-    choice: evalRes.primary_diagnosis.choice,
-    confidence: evalRes.primary_diagnosis.confidence,
-    probabilities: evalRes.primary_diagnosis.probabilities
-  };
-  data.primitives.choices.organ_system = {
-    type: 'choice',
-    choice: evalRes.organ_system.choice,
-    confidence: evalRes.organ_system.confidence,
-    probabilities: evalRes.organ_system.probabilities
-  };
-  data.primitives.choices.esi_triage_tier = {
-    type: 'choice',
-    choice: evalRes.esi_triage_tier.choice,
-    confidence: evalRes.esi_triage_tier.confidence,
-    probabilities: evalRes.esi_triage_tier.probabilities
-  };
-  data.primitives.nouls.red_flag_emergency_present = {
-    type: 'noul',
-    noul: Number(evalRes.red_flag_noul.toFixed(3))
-  };
-
-  data.rankedCandidates = data.rankedCandidates
-    .map((c) => {
-      const pJev = Number(evalRes.primary_diagnosis.probabilities[c.id] ?? c.bayesianPosterior);
-      const fused = Number((0.55 * pJev + 0.45 * c.bayesianPosterior).toFixed(4));
-      const pSys = Number(evalRes.organ_system.probabilities[c.organSystem] ?? c.organSystemProbability);
-      const beam = Number(Math.sqrt(Math.max(0, fused * pSys)).toFixed(4));
-      return {
-        ...c,
-        jevProbability: pJev,
-        probability: fused,
-        organSystemProbability: pSys,
-        hierarchicalBeamScore: beam
-      };
-    })
-    .sort((a, b) => b.probability - a.probability || b.logQmr - a.logQmr);
-
-  data.winner = data.rankedCandidates[0];
-  data.runnerUp = data.rankedCandidates[1] || data.winner;
-  data.routing.primaryConfidence = evalRes.primary_diagnosis.confidence;
-  data.routing.hierarchicalBeamScore = data.winner.hierarchicalBeamScore;
-  data.routing.summary = `Evaluated locally in browser via OpenJev (${evalRes.model}) using 4 direct 1-token option logit readouts (${evalRes.latencyMs}ms). Leading diagnosis: ${data.winner.name} (${data.winner.icd10}).`;
-
-  renderClassification(data, { animate: false });
-  return data;
+  if (
+    expectedSeq !== encounterRunSeq ||
+    openjevQueuedTask ||
+    !isOpenJevSelected() ||
+    getLoadedOpenJevModelId() !== targetModelId
+  ) {
+    return data;
+  }
+  const merged = mergeOpenJevEvaluation(data, evalRes);
+  currentClassification = merged;
+  renderClassification(merged, { animate: false });
+  return merged;
 }
 
 // Top Drawers Toggle Logic
@@ -363,34 +352,183 @@ function getAbsentBaseSet() {
   return new Set(absentEvidences.map((e) => e.split('_@_')[0]));
 }
 
-function markEvidencePresent(code) {
-  const base = String(code || '').split('_@_')[0];
-  if (!base) return;
-  absentEvidences = absentEvidences.filter((e) => e.split('_@_')[0] !== base);
-  if (!activeEvidences.some((e) => e === code || e.split('_@_')[0] === base)) {
-    activeEvidences.push(code);
+function markEvidencePresent(code, { source = 'manual', skipRun = false } = {}) {
+  const raw = String(code || '').trim();
+  const base = raw.split('_@_')[0];
+  if (!base || !EVIDENCES_CATALOG[base]) return;
+
+  if (source === 'manual') {
+    manualOverrides.set(base, 'present');
   }
-  renderRosTabsAndChart();
-  runCurrentEncounter();
+  absentEvidences = absentEvidences.filter((e) => e.split('_@_')[0] !== base);
+
+  if (raw === 'E_204_@_V_10') {
+    activeEvidences = activeEvidences.filter((e) => e.split('_@_')[0] !== 'E_204');
+    for (const k of [...tokenSources.keys()]) {
+      if (k === 'E_204' || k.startsWith('E_204_@_')) tokenSources.delete(k);
+    }
+    evidenceSources.delete('E_204');
+  } else {
+    const meta = EVIDENCES_CATALOG[base];
+    if (raw.includes('_@_')) {
+      if (meta?.dataType === 'C') {
+        activeEvidences = activeEvidences.filter((e) => e.split('_@_')[0] !== base);
+        for (const k of [...tokenSources.keys()]) {
+          if (k === base || k.startsWith(`${base}_@_` )) tokenSources.delete(k);
+        }
+      } else {
+        activeEvidences = activeEvidences.filter((e) => e !== base);
+      }
+      if (!activeEvidences.includes(raw)) {
+        activeEvidences.push(raw);
+      }
+    } else if (!activeEvidences.some((e) => e === raw || e.split('_@_')[0] === base)) {
+      activeEvidences.push(raw);
+    }
+    evidenceSources.set(base, source);
+    tokenSources.set(raw, source);
+  }
+
+  if (!skipRun) {
+    scheduleChartRun();
+  }
 }
 
-function markEvidenceAbsent(code) {
+function scheduleChartRun() {
+  renderRosTabsAndChart();
+  runCurrentEncounter({ animate: false, skipOpenJev: true });
+  if (isOpenJevSelected()) {
+    if (chartOpenJevTimer) clearTimeout(chartOpenJevTimer);
+    chartOpenJevTimer = setTimeout(() => {
+      chartOpenJevTimer = null;
+      runCurrentEncounter({ animate: false });
+    }, 350);
+  }
+}
+
+function markEvidenceAbsent(code, { source = 'manual', skipRun = false } = {}) {
   const base = String(code || '').split('_@_')[0];
-  if (!base) return;
+  if (!base || !EVIDENCES_CATALOG[base]) return;
+  if (source === 'manual') {
+    manualOverrides.set(base, 'absent');
+  }
   activeEvidences = activeEvidences.filter((e) => e.split('_@_')[0] !== base);
+  for (const k of [...tokenSources.keys()]) {
+    if (k === base || k.startsWith(`${base}_@_` )) tokenSources.delete(k);
+  }
   if (!absentEvidences.includes(base)) {
     absentEvidences.push(base);
   }
-  renderRosTabsAndChart();
-  runCurrentEncounter();
+  evidenceSources.set(base, source);
+  if (!skipRun) {
+    scheduleChartRun();
+  }
 }
 
 function removeEvidenceCompletely(code) {
   const base = String(code || '').split('_@_')[0];
+  manualOverrides.set(base, 'removed');
   activeEvidences = activeEvidences.filter((e) => e.split('_@_')[0] !== base);
   absentEvidences = absentEvidences.filter((e) => e.split('_@_')[0] !== base);
+  evidenceSources.delete(base);
+  for (const k of [...tokenSources.keys()]) {
+    if (k === base || k.startsWith(`${base}_@_` )) tokenSources.delete(k);
+  }
+  scheduleChartRun();
+}
+
+function pruneHpiOnlyFindings() {
+  activeEvidences = activeEvidences.filter((tok) => {
+    const base = tok.split('_@_')[0];
+    if (manualOverrides.get(base) === 'present') return true;
+    return tokenSources.get(tok) !== 'hpi_system_one';
+  });
+  for (const [tok, src] of [...tokenSources.entries()]) {
+    const base = tok.split('_@_')[0];
+    if (src === 'hpi_system_one' && manualOverrides.get(base) !== 'present') {
+      tokenSources.delete(tok);
+    }
+  }
+  absentEvidences = absentEvidences.filter((base) => {
+    if (manualOverrides.get(base) === 'absent') return true;
+    return evidenceSources.get(base) !== 'hpi_system_one';
+  });
+  for (const [base, src] of [...evidenceSources.entries()]) {
+    if (src === 'hpi_system_one' && !manualOverrides.has(base)) {
+      if (!activeEvidences.some((e) => e.split('_@_')[0] === base) && !absentEvidences.includes(base)) {
+        evidenceSources.delete(base);
+      }
+    }
+  }
+}
+
+function syncExtractedFindingsToChart(extracted) {
+  pruneHpiOnlyFindings();
+  if (!extracted) {
+    renderRosTabsAndChart();
+    return;
+  }
+
+  const normalized = Array.isArray(extracted)
+    ? { present: extracted, absent: [], antecedents: [] }
+    : extracted;
+
+  for (const rawAbs of normalized.absent || []) {
+    const code = typeof rawAbs === 'string' ? rawAbs.trim() : String(rawAbs?.code || '').trim();
+    const base = (typeof rawAbs === 'object' && rawAbs?.baseCode) || code.split('_@_')[0];
+    if (!base || !EVIDENCES_CATALOG[base]) continue;
+    const override = manualOverrides.get(base);
+    if (override === 'present' || override === 'removed' || evidenceSources.get(base) === 'manual') {
+      continue;
+    }
+    markEvidenceAbsent(base, { source: 'hpi_system_one', skipRun: true });
+  }
+
+  const positives = [...(normalized.present || []), ...(normalized.antecedents || [])];
+  for (const rawPos of positives) {
+    const code = typeof rawPos === 'string' ? rawPos.trim() : String(rawPos?.code || '').trim();
+    const base = (typeof rawPos === 'object' && rawPos?.baseCode) || code.split('_@_')[0];
+    if (!code || !base || !EVIDENCES_CATALOG[base]) continue;
+    const override = manualOverrides.get(base);
+    if (override === 'absent' || override === 'removed' || absentEvidences.includes(base)) {
+      continue;
+    }
+    if (code === 'E_204_@_V_10') {
+      if (override !== 'present') {
+        markEvidencePresent('E_204_@_V_10', { source: 'hpi_system_one', skipRun: true });
+      }
+      continue;
+    }
+    if (
+      code.includes('_@_') &&
+      EVIDENCES_CATALOG[base]?.dataType === 'C' &&
+      [...tokenSources.entries()].some(([tok, src]) => tok.startsWith(`${base}_@_`) && src === 'manual')
+    ) {
+      continue;
+    }
+    // Gate compound child attributes if their parent symptom is denied or removed
+    const parentCode = ['E_54', 'E_55', 'E_57'].includes(base)
+      ? 'E_53'
+      : ['E_130', 'E_131', 'E_132', 'E_133', 'E_134', 'E_135', 'E_136'].includes(base)
+        ? 'E_129'
+        : base === 'E_152'
+          ? 'E_151'
+          : null;
+    if (parentCode) {
+      const pOverride = manualOverrides.get(parentCode);
+      if (pOverride === 'absent' || pOverride === 'removed' || absentEvidences.includes(parentCode)) {
+        continue;
+      }
+    }
+
+    markEvidencePresent(code, { source: 'hpi_system_one', skipRun: true });
+
+    if (parentCode) {
+      markEvidencePresent(parentCode, { source: 'hpi_system_one', skipRun: true });
+    }
+  }
+
   renderRosTabsAndChart();
-  runCurrentEncounter();
 }
 
 // Render ROS Organ-System Tabs + Active Chart Buckets
@@ -515,15 +653,23 @@ function renderRosTabsAndChart() {
   negItems.sort((a, b) => b.ic - a.ic);
 
   const renderChip = (item, mode) => {
-    const detStr = item.details?.length ? ` (${item.details.slice(0, 2).join(', ')})` : '';
+    const detStr = item.details?.length ? ` (${item.details.slice(0, 4).join(', ')})` : '';
     const prefix = mode === 'neg' ? '− Denies: ' : mode === 'pmh' ? 'Hx: ' : '+ ';
     const flipAttr = mode === 'neg' ? `data-flip-pos="${item.code}"` : `data-flip-neg="${item.code}"`;
     const flipTitle = mode === 'neg' ? 'Click to switch to + Present' : 'Click to switch to − Denies (Pertinent Negative)';
+    const rawSrc = evidenceSources.get(item.code) || 'manual';
+    const srcLabel =
+      rawSrc === 'hpi_system_one' || rawSrc === 'system_one' || rawSrc === 'jev_system_one'
+        ? 'HPI · System One'
+        : rawSrc === 'preset'
+          ? 'Preset'
+          : 'Manual';
     return `
-      <span class="evidence-chip ${mode === 'neg' ? 'denied-chip' : mode === 'pmh' ? 'antecedent' : 'positive-chip'}" title="${item.fullLabel} (${item.code} · IC ${item.ic.toFixed(1)} nats)">
+      <span class="evidence-chip ${mode === 'neg' ? 'denied-chip' : mode === 'pmh' ? 'antecedent' : 'positive-chip'}" title="${item.fullLabel} (${item.code} · IC ${item.ic.toFixed(1)} nats · ${srcLabel})">
         <button type="button" class="chip-flip-btn" ${flipAttr} title="${flipTitle}">
           <strong>${prefix}${item.clinicianLabel}${detStr}</strong>
         </button>
+        <span class="chip-source-badge">${srcLabel}</span>
         <button type="button" class="chip-remove" data-remove-code="${item.code}" aria-label="Remove ${item.clinicianLabel}">×</button>
       </span>
     `;
@@ -640,9 +786,24 @@ evidenceSearchInput?.addEventListener('input', () => {
 });
 
 function resetBlankPatient() {
+  encounterIsInitialBootPreset = false;
   activeCaseId = 'custom-bedside-encounter';
   activeEvidences = [];
   absentEvidences = [];
+  evidenceSources.clear();
+  tokenSources.clear();
+  manualOverrides.clear();
+  checkedOrderState.clear();
+  lastExtractedSignature = null;
+  lastExtractedFindings = null;
+  if (narrativeDebounceTimer) {
+    clearTimeout(narrativeDebounceTimer);
+    narrativeDebounceTimer = null;
+  }
+  if (chartOpenJevTimer) {
+    clearTimeout(chartOpenJevTimer);
+    chartOpenJevTimer = null;
+  }
   if (narrativeInput) narrativeInput.value = '';
   if (activeCaseBadge) activeCaseBadge.textContent = 'CASE: CUSTOM PATIENT CHART';
   presetPillsEl?.querySelectorAll('.sample-pill').forEach((btn) => btn.classList.remove('active'));
@@ -660,21 +821,46 @@ btnNewPatient?.addEventListener('click', () => {
 narrativeInput?.addEventListener('input', () => {
   if (narrativeDebounceTimer) clearTimeout(narrativeDebounceTimer);
   narrativeDebounceTimer = setTimeout(() => {
+    narrativeDebounceTimer = null;
     runCurrentEncounter({ animate: false });
-  }, 320);
+  }, 700);
 });
 
-ageInput?.addEventListener('change', () => runCurrentEncounter({ animate: false }));
-sexSelect?.addEventListener('change', () => runCurrentEncounter({ animate: false }));
+ageInput?.addEventListener('change', () =>
+  runCurrentEncounter({ animate: false, skipOpenJev: Boolean(narrativeDebounceTimer) })
+);
+sexSelect?.addEventListener('change', () =>
+  runCurrentEncounter({ animate: false, skipOpenJev: Boolean(narrativeDebounceTimer) })
+);
 
 // Load Preset Clinical Case
-function loadPresetCase(preset) {
+function loadPresetCase(preset, { skipOpenJev = false, isInitialBoot = false } = {}) {
+  encounterIsInitialBootPreset = Boolean(isInitialBoot);
   activeCaseId = preset.caseId;
   activeEvidences = [...preset.evidences];
   absentEvidences = [];
+  evidenceSources.clear();
+  tokenSources.clear();
+  manualOverrides.clear();
+  checkedOrderState.clear();
+  for (const tok of activeEvidences) {
+    const base = String(tok).split('_@_')[0];
+    evidenceSources.set(base, 'preset');
+    tokenSources.set(tok, 'preset');
+  }
+  if (narrativeDebounceTimer) {
+    clearTimeout(narrativeDebounceTimer);
+    narrativeDebounceTimer = null;
+  }
+  if (chartOpenJevTimer) {
+    clearTimeout(chartOpenJevTimer);
+    chartOpenJevTimer = null;
+  }
   if (ageInput) ageInput.value = String(preset.age);
   if (sexSelect) sexSelect.value = preset.sex;
   if (narrativeInput) narrativeInput.value = preset.vignette;
+  lastExtractedSignature = `${String(preset.vignette || '').trim()}::${preset.age}::${preset.sex}`;
+  lastExtractedFindings = null;
   if (activeCaseBadge) activeCaseBadge.textContent = `CASE: ${preset.groundTruthName.toUpperCase()} (${preset.icd10})`;
 
   presetPillsEl?.querySelectorAll('.sample-pill').forEach((btn) => {
@@ -682,7 +868,7 @@ function loadPresetCase(preset) {
   });
 
   renderRosTabsAndChart();
-  runCurrentEncounter({ animate: true });
+  runCurrentEncounter({ animate: true, skipOpenJev });
 }
 
 function initPresetPills() {
@@ -708,22 +894,32 @@ function initPresetPills() {
   });
 }
 
+function getResolvedOrderSet(data) {
+  if (data?.orderSet) return data.orderSet;
+  return resolveClinicalOrderSet({
+    winner: data?.winner,
+    cdrs: data?.telemetry?.clinicalDecisionRules,
+    esiLevel: data?.routing?.esiLevel,
+    telemetry: data?.telemetry,
+    evidences: activeEvidences
+  });
+}
+
 // Build EHR-Ready SOAP / Medical Decision Making (MDM) Note
 function buildClinicalMdmNote(data) {
   const demo = data.telemetry.patientDemographics;
   const evSum = data.telemetry.evidenceSummary;
   const cdrs = data.telemetry.clinicalDecisionRules;
-  const w = data.winner;
   const top5 = data.rankedCandidates.slice(0, 5);
-  const workupKey = data.routing.workupPathway || 'ecg_troponin_cath';
-  const orderSet = CLINICAL_ORDER_SETS[workupKey] || CLINICAL_ORDER_SETS.ecg_troponin_cath;
+  const orderSet = getResolvedOrderSet(data);
+  const orderTitle = orderSet.orderSetTitle || orderSet.title || 'Clinical Order Set';
 
   const posList = (evSum.topInformationContentFindings || []).map((f) => f.clinicianLabel || getClinicianLabel(f.code));
   const negList = (evSum.absentFindings || []).map((f) => f.clinicianLabel || getClinicianLabel(f.code));
   const pmhList = (evSum.activeAntecedents || []).map((f) => f.clinicianLabel || getClinicianLabel(f.code));
   const hpiText = (narrativeInput?.value || '').trim() || `${demo.age}yo ${demo.sex} presenting for acute clinical evaluation.`;
 
-  return [
+  const lines = [
     `CLINICAL ASSESSMENT & MEDICAL DECISION MAKING (MDM)`,
     `===================================================`,
     `PATIENT: ${demo.age}yo ${demo.sex === 'M' ? 'Male' : 'Female'} | TRIAGE ACUITY: ${ESI_LABELS[data.routing.esiLevel] || 'ESI Level 3'}`,
@@ -747,24 +943,150 @@ function buildClinicalMdmNote(data) {
         `      Supporting: ${c.matchedSignature.map((s) => getClinicianLabel(s.code)).join(', ') || 'Clinical presentation'}`
     ),
     ``,
-    `4. DIAGNOSTIC WORKUP & DISPOSITION PLAN (${orderSet.title}):`,
+    `4. DIAGNOSTIC WORKUP & DISPOSITION PLAN (${orderTitle}):`,
     `   • Disposition: ${orderSet.disposition}`,
-    ...orderSet.orders.map((o) => `   [ ] ${o}`)
-  ].join('\n');
+    ...(orderSet.orders || []).map((o) => `   [${checkedOrderState.get(o) ? 'x' : ' '}] ${o}`)
+  ];
+
+  if (orderSet.returnPrecautions?.length) {
+    lines.push(`   • Return Precautions: ${orderSet.returnPrecautions.join(' | ')}`);
+  }
+
+  return lines.join('\n');
 }
 
-async function runCurrentEncounter({ animate = false } = {}) {
-  const age = parseInt(ageInput?.value || '58', 10);
-  const sex = sexSelect?.value || 'M';
+function updateNlpBadgeFromClassification(data) {
+  if (nlpStatusBadge && data?.telemetry?.evidenceSummary) {
+    const posCnt =
+      data.telemetry.evidenceSummary.activeSymptomCount + data.telemetry.evidenceSummary.activeAntecedentCount;
+    const negCnt = data.telemetry.evidenceSummary.absentFindingCount || 0;
+    nlpStatusBadge.textContent = `System One Chart: ${posCnt} Present (+) · ${negCnt} Denied (−)`;
+  }
+}
+
+async function drainOpenJevQueue() {
+  if (openjevQueueRunning) return;
+  openjevQueueRunning = true;
+  try {
+    while (openjevQueuedTask) {
+      const task = openjevQueuedTask;
+      openjevQueuedTask = null;
+      const targetModelId = getSelectedOpenJevModelId();
+      const loadedBefore = getLoadedOpenJevModelId() === targetModelId;
+
+      if (!loadedBefore) {
+        if (nlpStatusBadge) {
+          nlpStatusBadge.textContent = `Queued · Loading ${targetModelId.toUpperCase()}...`;
+        }
+        if (runBtnLabel) runBtnLabel.textContent = 'Queued for OpenJev...';
+        await triggerOpenJevLoad(targetModelId);
+      }
+
+      if (openjevQueuedTask && openjevQueuedTask.seq > task.seq) {
+        continue;
+      }
+      if (getLoadedOpenJevModelId() !== targetModelId || !isOpenJevSelected()) {
+        continue;
+      }
+
+      if (task.needsExtract && task.narrative) {
+        if (nlpStatusBadge) nlpStatusBadge.textContent = `System One Extracting (${targetModelId})...`;
+        if (runBtnLabel) runBtnLabel.textContent = 'Analyzing HPI (System One)...';
+
+        const extracted = await extractClinicalFindingsInBrowser({
+          narrative: task.narrative,
+          age: task.age,
+          sex: task.sex,
+          modelId: targetModelId
+        });
+
+        if (task.seq !== encounterRunSeq || (openjevQueuedTask && openjevQueuedTask.seq > task.seq)) {
+          continue;
+        }
+
+        lastExtractedSignature = `${task.narrative}::${task.age}::${task.sex}`;
+        lastExtractedFindings = extracted;
+        syncExtractedFindingsToChart(extracted);
+      }
+
+      if (task.seq !== encounterRunSeq || (openjevQueuedTask && openjevQueuedTask.seq > task.seq)) {
+        continue;
+      }
+
+      if (runBtnLabel) runBtnLabel.textContent = 'Evaluating System One...';
+
+      const baseData = classifyInBrowserQmr(
+        {
+          evidences: activeEvidences,
+          absentEvidences,
+          extractedFindings: lastExtractedFindings,
+          narrative: task.narrative,
+          age: task.age,
+          sex: task.sex
+        },
+        { caseId: task.caseId, narrative: task.narrative }
+      );
+      currentClassification = baseData;
+      renderClassification(baseData, { animate: false });
+
+      await applyOpenJevToClassification(baseData, targetModelId, task.seq);
+
+      if (task.seq === encounterRunSeq && !openjevQueuedTask) {
+        if (runBtnLabel) runBtnLabel.textContent = 'Update Differential & Triage';
+        updateNlpBadgeFromClassification(currentClassification);
+      }
+    }
+  } catch (err) {
+    if (!err?.superseded && !/superseded/i.test(err?.message || '')) {
+      if (nlpStatusBadge) nlpStatusBadge.textContent = `System One Error: ${err?.message || err}`;
+    }
+    if (runBtnLabel) runBtnLabel.textContent = 'Update Differential & Triage';
+  } finally {
+    openjevQueueRunning = false;
+    if (openjevQueuedTask) {
+      drainOpenJevQueue();
+    } else if (runBtnLabel && !openjevQueuedTask) {
+      runBtnLabel.textContent = 'Update Differential & Triage';
+    }
+  }
+}
+
+async function runCurrentEncounter({ animate = false, forceExtract = false, skipOpenJev = false } = {}) {
+  if (!skipOpenJev) {
+    encounterIsInitialBootPreset = false;
+    if (narrativeDebounceTimer) {
+      clearTimeout(narrativeDebounceTimer);
+      narrativeDebounceTimer = null;
+    }
+    if (chartOpenJevTimer) {
+      clearTimeout(chartOpenJevTimer);
+      chartOpenJevTimer = null;
+    }
+  }
+
+  encounterRunSeq += 1;
+  const mySeq = encounterRunSeq;
+
+  const rawAge = parseInt(ageInput?.value || '45', 10);
+  const age = Number.isFinite(rawAge) && rawAge > 0 ? Math.min(105, rawAge) : 45;
+  const sex = sexSelect?.value || 'F';
   const narrative = narrativeInput?.value || '';
+  const cleanNarrative = narrative.trim();
+  const sig = `${cleanNarrative}::${age}::${sex}`;
 
-  if (runBtnLabel) runBtnLabel.textContent = 'Updating Differential...';
+  if (!cleanNarrative) {
+    pruneHpiOnlyFindings();
+    lastExtractedSignature = null;
+    lastExtractedFindings = null;
+    renderRosTabsAndChart();
+  }
 
-  // Instantaneous deterministic QMR-DT + Phrank pass in browser first
+  // Instantaneous deterministic QMR-DT + Phrank pass over current chart codes (zero narrative regex)
   let data = classifyInBrowserQmr(
     {
       evidences: activeEvidences,
       absentEvidences,
+      extractedFindings: lastExtractedFindings,
       narrative,
       age,
       sex
@@ -772,15 +1094,13 @@ async function runCurrentEncounter({ animate = false } = {}) {
     { caseId: activeCaseId, narrative }
   );
 
-  // Update NLP extraction status badge
-  if (nlpStatusBadge && data?.telemetry?.evidenceSummary) {
-    const posCnt = data.telemetry.evidenceSummary.activeSymptomCount + data.telemetry.evidenceSummary.activeAntecedentCount;
-    const negCnt = data.telemetry.evidenceSummary.absentFindingCount || 0;
-    nlpStatusBadge.textContent = `Parsed: ${posCnt} Present (+) · ${negCnt} Denied (−)`;
-  }
+  currentClassification = data;
+  renderClassification(data, { animate });
+  updateNlpBadgeFromClassification(data);
 
-  // If local backend or BYOK API key is available and OpenJev local mode is not forced, call /api/classify
+  // Cloud TypeSafe API path
   if (!isOpenJevSelected() && (hasLocalBackend || getBrowserApiKey())) {
+    if (runBtnLabel) runBtnLabel.textContent = 'Analyzing via TypeSafe Cloud...';
     try {
       const resp = await fetch('./api/classify', {
         method: 'POST',
@@ -795,26 +1115,67 @@ async function runCurrentEncounter({ animate = false } = {}) {
           apiKey: getBrowserApiKey()
         })
       });
-      if (resp.ok) {
+      if (resp.ok && mySeq === encounterRunSeq) {
         data = await resp.json();
+        if (data.extractedFindings) {
+          lastExtractedFindings = data.extractedFindings;
+          lastExtractedSignature = sig;
+          syncExtractedFindingsToChart(data.extractedFindings);
+        }
+        currentClassification = data;
+        renderClassification(data, { animate: false });
+        updateNlpBadgeFromClassification(data);
       }
     } catch {
       // keep browser QMR-DT result
     }
+    if (runBtnLabel && mySeq === encounterRunSeq) {
+      runBtnLabel.textContent = 'Update Differential & Triage';
+    }
+    return;
   }
 
-  currentClassification = data;
+  const hasAnyInput =
+    activeEvidences.some((e) => e !== 'E_204_@_V_10') ||
+    absentEvidences.length > 0 ||
+    Boolean(cleanNarrative);
+
+  if (isOpenJevSelected() && !skipOpenJev && hasAnyInput) {
+    const needsExtract = Boolean(cleanNarrative) && (forceExtract || sig !== lastExtractedSignature);
+    const targetModelId = getSelectedOpenJevModelId();
+    const isLoaded = getLoadedOpenJevModelId() === targetModelId;
+
+    if (runBtnLabel) {
+      runBtnLabel.textContent = isLoaded
+        ? needsExtract
+          ? 'Analyzing HPI (System One)...'
+          : 'Evaluating System One...'
+        : 'Queued for OpenJev...';
+    }
+    if (nlpStatusBadge && needsExtract) {
+      nlpStatusBadge.textContent = isLoaded
+        ? `System One Extracting (${targetModelId})...`
+        : `Queued · Loading ${targetModelId.toUpperCase()}...`;
+    }
+
+    openjevQueuedTask = {
+      seq: mySeq,
+      narrative: cleanNarrative,
+      age,
+      sex,
+      caseId: activeCaseId,
+      needsExtract
+    };
+    drainOpenJevQueue();
+    return;
+  }
+
   if (runBtnLabel) runBtnLabel.textContent = 'Update Differential & Triage';
-
-  renderClassification(data, { animate });
-
-  if (isOpenJevSelected()) {
-    await applyOpenJevToClassification(data);
-  }
 }
 
 btnRunDiagnosis?.addEventListener('click', () => {
-  runCurrentEncounter({ animate: true });
+  const hasNarr = Boolean((narrativeInput?.value || '').trim());
+  runCurrentEncounter({ animate: true, forceExtract: hasNarr });
 });
 
 function renderClassification(data, { animate = true } = {}) {
@@ -879,24 +1240,79 @@ function renderClassification(data, { animate = true } = {}) {
   }
 
   // Actionable Bedside Order Set & Disposition
-  const workupKey = data.routing.workupPathway || 'ecg_troponin_cath';
-  const orderSet = CLINICAL_ORDER_SETS[workupKey] || CLINICAL_ORDER_SETS.ecg_troponin_cath;
+  const orderSet = getResolvedOrderSet(data);
   const ordersTitleEl = document.getElementById('orders-panel-title');
   const ordersDispEl = document.getElementById('orders-disposition-badge');
   const ordersListEl = document.getElementById('orders-checklist');
-  if (ordersTitleEl) ordersTitleEl.textContent = orderSet.title;
-  if (ordersDispEl) ordersDispEl.textContent = orderSet.disposition;
+  const ordersReturnEl = document.getElementById('orders-return-precautions');
+  const ordersAvoidEl = document.getElementById('orders-avoid-list');
+
+  if (ordersTitleEl) ordersTitleEl.textContent = orderSet.orderSetTitle || orderSet.title || 'Clinical Order Set';
+  if (ordersDispEl) ordersDispEl.textContent = orderSet.disposition || '';
+
+  const categorizedOrders = [];
+  for (const ord of orderSet.urgentOrders || []) {
+    categorizedOrders.push({ cat: 'URGENT', isUrgent: true, text: ord });
+  }
+  for (const ord of orderSet.diagnosticWorkup || []) {
+    categorizedOrders.push({ cat: 'WORKUP', isUrgent: false, text: ord });
+  }
+  for (const ord of orderSet.therapeutics || []) {
+    categorizedOrders.push({ cat: 'RX / TX', isUrgent: false, text: ord });
+  }
+  if (!categorizedOrders.length) {
+    for (const ord of orderSet.orders || []) {
+      categorizedOrders.push({ cat: 'ORDER', isUrgent: false, text: ord });
+    }
+  }
+
   if (ordersListEl) {
-    ordersListEl.innerHTML = orderSet.orders
-      .map(
-        (ord) => `
+    ordersListEl.innerHTML = categorizedOrders
+      .map((item, idx) => {
+        const isChecked = Boolean(checkedOrderState.get(item.text));
+        return `
         <li class="order-check-item">
-          <span class="order-check-box" aria-hidden="true">✓</span>
-          <span>${ord}</span>
+          <label class="order-check-label">
+            <input type="checkbox" class="order-checkbox" data-order-idx="${idx}" ${isChecked ? 'checked' : ''} />
+            <span><span class="order-cat-tag ${item.isUrgent ? 'urgent' : ''}">${item.cat}</span>${item.text}</span>
+          </label>
         </li>
-      `
-      )
+      `;
+      })
       .join('');
+
+    ordersListEl.querySelectorAll('.order-checkbox').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const idx = Number(cb.getAttribute('data-order-idx'));
+        const item = categorizedOrders[idx];
+        if (item) {
+          checkedOrderState.set(item.text, cb.checked);
+          const mdmEl = document.getElementById('mdm-note-preview-text');
+          if (mdmEl && currentClassification) {
+            mdmEl.textContent = buildClinicalMdmNote(currentClassification);
+          }
+        }
+      });
+    });
+  }
+
+  if (ordersReturnEl) {
+    if (orderSet.returnPrecautions?.length) {
+      ordersReturnEl.removeAttribute('hidden');
+      ordersReturnEl.innerHTML = `<strong>RETURN PRECAUTIONS:</strong> ${orderSet.returnPrecautions.join(' · ')}`;
+    } else {
+      ordersReturnEl.setAttribute('hidden', '');
+      ordersReturnEl.textContent = '';
+    }
+  }
+  if (ordersAvoidEl) {
+    if (orderSet.contraindicatedOrAvoid?.length) {
+      ordersAvoidEl.removeAttribute('hidden');
+      ordersAvoidEl.innerHTML = `<strong>AVOID / LOW-VALUE:</strong> ${orderSet.contraindicatedOrAvoid.join(' · ')}`;
+    } else {
+      ordersAvoidEl.setAttribute('hidden', '');
+      ordersAvoidEl.textContent = '';
+    }
   }
 
   // MDM / SOAP Note Preview
@@ -908,7 +1324,7 @@ function renderClassification(data, { animate = true } = {}) {
   const sumEl = document.getElementById('routing-summary');
   if (sumEl) sumEl.textContent = data.routing.summary;
 
-  // Card 02: Interactive Bedside History Questions (Yes / No)
+  // Card 02: Interactive Bedside History Questions (Binary + Multi-Choice M + Ordinal/Categorical C)
   const entropyBadge = document.getElementById('entropy-stats-badge');
   if (entropyBadge) {
     entropyBadge.textContent = `Diagnostic Uncertainty: ${data.telemetry.activeInquiry.differentialEntropyBits.toFixed(2)} bits`;
@@ -917,11 +1333,104 @@ function renderClassification(data, { animate = true } = {}) {
   const voiContainer = document.getElementById('voi-questions-container');
   if (voiContainer) {
     const nextQs = data.telemetry.activeInquiry.nextBestQuestions || [];
+    const renderVoiActionsHtml = (q) => {
+      const evMeta = EVIDENCES_CATALOG[q.code];
+      const dType = q.dataType || evMeta?.dataType || 'B';
+      const valMap = evMeta?.values || {};
+      const valKeys = Object.keys(valMap);
+
+      if (dType === 'C' && valKeys.length === 0) {
+        const minV = q.scaleMin ?? 0;
+        const maxV = q.scaleMax ?? 10;
+        return `
+          <div class="voi-q-value-pills">
+            <button type="button" class="voi-value-pill" data-voi-value="2">Mild (2/10)</button>
+            <button type="button" class="voi-value-pill" data-voi-value="5">Moderate (5/10)</button>
+            <button type="button" class="voi-value-pill" data-voi-value="8">Severe (8/10)</button>
+          </div>
+          <div class="voi-q-range-row">
+            <input type="range" min="${minV}" max="${maxV}" value="5" data-voi-code="${q.code}" aria-label="${getClinicianLabel(q.code)} scale" />
+            <span class="voi-range-val">5/${maxV}</span>
+            <button type="button" class="voi-apply-btn" data-voi-apply="${q.code}">Apply</button>
+          </div>
+          <div class="voi-q-actions">
+            <button type="button" class="voi-action-btn no" data-voi-no="${q.code}">− None / Denies</button>
+          </div>
+        `;
+      }
+
+      if (dType === 'C' || dType === 'M') {
+        if (valKeys.length === 2 && valKeys.includes('V_12') && valKeys.includes('V_10')) {
+          return `
+            <div class="voi-q-value-pills">
+              <button type="button" class="voi-value-pill" data-voi-value="V_12">+ Yes</button>
+              <button type="button" class="voi-value-pill" data-voi-value="V_10">− No</button>
+            </div>
+            <div class="voi-q-actions">
+              <button type="button" class="voi-action-btn no" data-voi-no="${q.code}">− Denies</button>
+            </div>
+          `;
+        }
+
+        const topChoices = Array.isArray(q.choices) && q.choices.length
+          ? q.choices
+          : valKeys
+              .filter((v) => v !== 'V_11' && v !== 'V_123')
+              .slice(0, 8)
+              .map((vCode) => ({ vCode, label: valMap[vCode] || vCode }));
+
+        const allOptions = [];
+        const seenOpts = new Set();
+        for (const ch of topChoices) {
+          if (ch.vCode && !seenOpts.has(ch.vCode)) {
+            seenOpts.add(ch.vCode);
+            allOptions.push({ vCode: ch.vCode, label: ch.label });
+          }
+        }
+        for (const vCode of valKeys) {
+          if (vCode !== 'V_11' && vCode !== 'V_123' && !seenOpts.has(vCode)) {
+            seenOpts.add(vCode);
+            allOptions.push({ vCode, label: valMap[vCode] || vCode });
+          }
+        }
+
+        return `
+          <div class="voi-q-value-pills">
+            ${topChoices
+              .slice(0, 4)
+              .map((c) => `<button type="button" class="voi-value-pill" data-voi-value="${c.vCode}">${c.label}</button>`)
+              .join('')}
+          </div>
+          <div class="voi-q-select-row">
+            <select class="studio-select" data-voi-code="${q.code}" aria-label="${getClinicianLabel(q.code)} options">
+              <option value="">Select finding...</option>
+              ${allOptions.map((o) => `<option value="${o.vCode}">${o.label}</option>`).join('')}
+            </select>
+            <button type="button" class="voi-apply-btn" data-voi-apply="${q.code}">Apply</button>
+          </div>
+          <div class="voi-q-actions">
+            <button type="button" class="voi-action-btn no" data-voi-no="${q.code}">− No / Denies</button>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="voi-q-actions">
+          <button type="button" class="voi-action-btn yes" data-voi-yes="${q.code}">
+            + Yes (Present)
+          </button>
+          <button type="button" class="voi-action-btn no" data-voi-no="${q.code}">
+            − No (Denies)
+          </button>
+        </div>
+      `;
+    };
+
     voiContainer.innerHTML = nextQs.length
       ? nextQs
           .map(
             (q) => `
-          <div class="voi-question-card">
+          <div class="voi-question-card" data-voi-code="${q.code}">
             <div class="voi-q-top">
               <span class="voi-q-title">${getClinicianLabel(q.code)}</span>
               <span class="voi-q-gain">ΔH −${q.informationGainBits.toFixed(2)} bits</span>
@@ -930,19 +1439,41 @@ function renderClassification(data, { animate = true } = {}) {
             <div class="voi-q-sub">
               Evaluates <strong>${q.discriminatesFor}</strong> (Sensitivity ${(q.sensitivityInTarget * 100).toFixed(0)}%)
             </div>
-            <div class="voi-q-actions">
-              <button type="button" class="voi-action-btn yes" data-voi-yes="${q.code}">
-                + Yes (Present)
-              </button>
-              <button type="button" class="voi-action-btn no" data-voi-no="${q.code}">
-                − No (Denies)
-              </button>
-            </div>
+            ${renderVoiActionsHtml(q)}
           </div>
         `
           )
           .join('')
       : `<div class="mono-label">Differential uncertainty is fully resolved (H &lt; 0.05 bits).</div>`;
+
+    voiContainer.querySelectorAll('.voi-question-card').forEach((card) => {
+      const code = card.getAttribute('data-voi-code');
+      const rangeInput = card.querySelector('input[type="range"][data-voi-code]');
+      const rangeLabel = card.querySelector('.voi-range-val');
+      if (rangeInput && rangeLabel) {
+        rangeInput.addEventListener('input', () => {
+          rangeLabel.textContent = `${rangeInput.value}/${rangeInput.max || 10}`;
+        });
+      }
+
+      card.querySelectorAll('[data-voi-value]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const val = btn.getAttribute('data-voi-value');
+          if (code && val) markEvidencePresent(`${code}_@_${val}`);
+        });
+      });
+
+      card.querySelectorAll('[data-voi-apply]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const sel = card.querySelector(`select[data-voi-code="${code}"]`);
+          const rng = card.querySelector(`input[type="range"][data-voi-code="${code}"]`);
+          const chosen = sel?.value || rng?.value || '';
+          if (code && chosen !== '') {
+            markEvidencePresent(`${code}_@_${chosen}`);
+          }
+        });
+      });
+    });
 
     voiContainer.querySelectorAll('[data-voi-yes]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1414,15 +1945,18 @@ async function initApp() {
     hasLocalBackend = false;
   }
 
-  // If no server .env key and no browser BYOK key, default to #1 Top In-Browser OpenJev model (Qwen3.5-4B)
+  // If no server .env key and no browser BYOK key, default to reliable OpenJev model (minicpm5-2b)
   if (!hasLocalBackend && !getBrowserApiKey() && engineModeSelect) {
-    engineModeSelect.value = 'openjev:qwen3.5-4b';
+    engineModeSelect.value = `openjev:${DEFAULT_OPENJEV_MODEL_ID}`;
     syncEngineModeUI();
   }
 
   const firstPreset = DDXPLUS_KB.featuredPresets?.[0];
   if (firstPreset) {
-    loadPresetCase(firstPreset);
+    loadPresetCase(firstPreset, { skipOpenJev: true, isInitialBoot: true });
+  }
+  if (!hasLocalBackend && !getBrowserApiKey() && isOpenJevSelected()) {
+    triggerOpenJevLoad(DEFAULT_OPENJEV_MODEL_ID);
   }
 }
 

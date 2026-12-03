@@ -4,17 +4,17 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>DDx · Differential</title>
-  <meta name="description" content="DDx · Differential: Clinician-friendly differential diagnosis and emergency triage workbench across 49 DDXPlus ICD-10 pathologies powered by QMR-DT Bayesian Networks, Phrank Information Content, TypeSafe System One (jev-latest), and In-Browser OpenJev (Qwen3.5-4B WASM)." />
+  <meta name="description" content="DDx · Differential: Clinician-friendly differential diagnosis and emergency triage workbench across 49 DDXPlus ICD-10 pathologies powered by QMR-DT Bayesian Networks, Phrank Information Content, TypeSafe System One (jev-latest), and In-Browser OpenJev (MiniCPM5-2B / Qwen3.5-4B WASM)." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://h3manth.com/ai/ddx/" />
   <meta property="og:title" content="DDx · Differential" />
-  <meta property="og:description" content="Science-backed clinical differential diagnosis &amp; bedside triage studio across 49 ICD-10s and 223 clinical findings powered by QMR-DT Bayesian Networks, Phrank IC, HEART/Wells/CURB-65, and in-browser Qwen3.5-4B Jev." />
+  <meta property="og:description" content="Science-backed clinical differential diagnosis &amp; bedside triage studio across 49 ICD-10s and 223 clinical findings powered by QMR-DT Bayesian Networks, Phrank IC, HEART/Wells/CURB-65, and in-browser MiniCPM5-2B / Qwen3.5-4B System One." />
   <meta property="og:image" content="https://h3manth.com/ai/ddx/og-image.png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="DDx · Differential" />
-  <meta name="twitter:description" content="Science-backed clinical differential diagnosis &amp; bedside triage studio across 49 ICD-10s and 223 clinical findings powered by QMR-DT Bayesian Networks, Phrank IC, HEART/Wells/CURB-65, and in-browser Qwen3.5-4B Jev." />
+  <meta name="twitter:description" content="Science-backed clinical differential diagnosis &amp; bedside triage studio across 49 ICD-10s and 223 clinical findings powered by QMR-DT Bayesian Networks, Phrank IC, HEART/Wells/CURB-65, and in-browser MiniCPM5-2B / Qwen3.5-4B System One." />
   <meta name="twitter:image" content="https://h3manth.com/ai/ddx/og-image.png" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -22,7 +22,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="describedby" href="./.well-known/agent-card.json" type="application/json" />
   <link rel="describedby" href="./llms.txt" type="text/plain" />
-  <link rel="stylesheet" href="./styles.css?v=4" />
+  <link rel="stylesheet" href="./styles.css?v=5" />
 </head>
 <body>
   <!-- Subtle Top Utility Bar -->
@@ -42,7 +42,7 @@
       <div class="top-actions">
         <button type="button" class="top-pill-btn" id="btn-toggle-engine" aria-expanded="false">
           <span class="status-dot" id="engine-dot"></span>
-          <span id="engine-status-text">Engine: Jev / OpenJev Qwen3.5-4B</span>
+          <span id="engine-status-text">Engine: OpenJev MiniCPM5-2B · System One</span>
         </button>
         <button type="button" class="top-pill-btn" id="btn-toggle-eval" aria-expanded="false">
           <span>Clinical Validation · N=60</span>
@@ -57,7 +57,7 @@
     <div class="top-drawer" id="drawer-engine" hidden>
       <div class="drawer-inner">
         <div class="drawer-header">
-          <span class="drawer-title">DECISION ENGINE &amp; RUNTIME (TYPESAFE CLOUD BYOK OR OPENJEV TOP IN-BROWSER QWEN3.5-4B WASM)</span>
+          <span class="drawer-title">DECISION ENGINE &amp; RUNTIME (TYPESAFE CLOUD BYOK OR OPENJEV IN-BROWSER SYSTEM ONE WASM)</span>
           <button type="button" class="drawer-close" id="btn-close-engine">Close</button>
         </div>
         <div class="engine-controls-grid">
@@ -66,15 +66,15 @@
               TypeSafe Cloud API (BYOK / .env)
             </button>
             <button type="button" class="engine-mode-pill" id="btn-mode-openjev">
-              OpenJev In-Browser (Qwen3.5-4B #1 Local Model)
+              OpenJev In-Browser (MiniCPM5-2B Default)
             </button>
           </div>
           <div class="decision-links-wrap">
             <select id="engine-mode-select" class="studio-select" aria-label="Decision Engine Mode">
               <option value="typesafe-cloud">TypeSafe Cloud · jev-latest (88.3% Published Agreement)</option>
-              <option value="openjev:qwen3.5-4b">OpenJev Local · Qwen3.5-4B (#1 Top In-Browser · 84.5% Jev Agreement · 3.01 GB)</option>
-              <option value="openjev:minicpm5-2b">OpenJev Local · MiniCPM5-2B (63.7% Jev Agreement · 1.56 GB)</option>
-              <option value="openjev:qwen3-0.6b">OpenJev Local · Qwen3-0.6B (40.7% Jev Agreement · 639 MB)</option>
+              <option value="openjev:minicpm5-2b">OpenJev Local · MiniCPM5-2B (Default In-Browser · 1.56 GB)</option>
+              <option value="openjev:qwen3.5-4b">OpenJev Local · Qwen3.5-4B (84.5% Jev Agreement · 3.01 GB)</option>
+              <option value="openjev:qwen3-0.6b">OpenJev Local · Qwen3-0.6B (Fast Lite · 639 MB)</option>
             </select>
             <a href="https://openjev.com/" target="_blank" rel="noopener" class="openjev-link-badge">openjev.com ↗</a>
           </div>
@@ -102,10 +102,10 @@
 
         <div class="openjev-controls" id="openjev-controls" style="display: none;">
           <span class="mono-label" id="openjev-status-text">
-            Runs #1 top in-browser OpenJev model (Qwen3.5-4B GGUF, 84.5% TypeSafe agreement) via @wllama/wllama 1-token direct logit readout (A..L). Zero patient data leaves the browser.
+            Runs in-browser OpenJev System One (MiniCPM5-2B default, 1.56 GB GGUF) via @wllama/wllama semantic HPI extraction + 1-token direct logit readout. Zero patient data leaves the browser.
           </span>
           <button type="button" class="btn-primary-sm" id="btn-load-openjev">
-            <span id="load-openjev-label">Load &amp; Run Qwen3.5-4B In-Browser</span>
+            <span id="load-openjev-label">Load &amp; Run MiniCPM5-2B In-Browser</span>
           </button>
         </div>
       </div>
@@ -159,7 +159,7 @@
               <rect x="66" y="68" width="70" height="18" rx="2" fill="none" stroke="#111111" stroke-width="1" />
               <text x="101" y="80" text-anchor="middle" font-family="'Geist Mono', monospace" font-size="8.5" font-weight="600" letter-spacing="1" fill="#111111">HPI &amp; ROS</text>
               <text x="194" y="102" text-anchor="middle" font-family="'Inter', sans-serif" font-size="14" font-weight="600" fill="#111111">Positives (+), Denials (−) &amp; PMH</text>
-              <text x="194" y="124" text-anchor="middle" font-family="'Geist Mono', monospace" font-size="10.5" fill="#52525b">223 DDXPlus Evidences · NegEx NLP</text>
+              <text x="194" y="124" text-anchor="middle" font-family="'Geist Mono', monospace" font-size="10.5" fill="#52525b">223 DDXPlus Evidences · System One NLP</text>
             </g>
             <g>
               <rect x="52" y="198" width="284" height="92" rx="8" fill="#ffffff" stroke="#111111" stroke-width="1.2" />
@@ -393,8 +393,8 @@
       <div class="intake-grid">
         <div class="intake-left">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            <label for="clinical-narrative-input" class="mono-label">02 · HPI / CLINICAL PRESENTATION NOTE (AUTO-EXTRACTS + POSITIVES &amp; − PERTINENT NEGATIVES):</label>
-            <span class="mono-badge" id="nlp-parse-status-badge">NLP Ready · NegEx Enabled</span>
+            <label for="clinical-narrative-input" class="mono-label">02 · HPI / CLINICAL PRESENTATION NOTE (SYSTEM ONE EXTRACTS + POSITIVES &amp; − PERTINENT NEGATIVES):</label>
+            <span class="mono-badge" id="nlp-parse-status-badge">System One Ready · Zero Regex</span>
           </div>
           <textarea
             id="clinical-narrative-input"
@@ -527,6 +527,8 @@
           <ul class="orders-checklist" id="orders-checklist">
             <!-- Populated dynamically by app.js -->
           </ul>
+          <div class="orders-secondary-block" id="orders-return-precautions" hidden></div>
+          <div class="orders-secondary-block" id="orders-avoid-list" hidden></div>
         </div>
 
         <!-- Collapsible EHR-Ready MDM / SOAP Clinical Note Preview -->
@@ -666,6 +668,6 @@
     </div>
   </footer>
 
-  <script type="module" src="./app.js?v=4"></script>
+  <script type="module" src="./app.js?v=5"></script>
 </body>
 </html>

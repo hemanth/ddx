@@ -116,7 +116,7 @@ export const DOCTOR_ROS_GROUPS = [
 ];
 
 // Actionable Physician Bedside Order Sets mapped to diagnostic pathways
-export const CLINICAL_ORDER_SETS = {
+const LEGACY_ORDER_SETS = {
   ecg_troponin_cath: {
     title: 'ACS / Acute Cardiac Rule-Out Order Set',
     disposition: 'Emergency Department Cardiac Bay · Continuous Telemetry',
@@ -185,99 +185,1252 @@ export const CLINICAL_ORDER_SETS = {
   }
 };
 
-// Clinical synonym and natural-language phrase lexicon mapping free text to DDXPlus Evidence codes
-const CLINICAL_SYNONYM_LEXICON = [
-  { pattern: /\b(fever|febrile|pyrexia|high temp|temperature|38\.5|39\b|101f|102f)\b/i, codes: ['E_91'] },
-  { pattern: /\b(chills|rigors|shivering|shaking chills)\b/i, codes: ['E_94'] },
-  { pattern: /\b(sweat|diaphoresis|diaphoretic|clammy|drenched|night sweats)\b/i, codes: ['E_50'] },
-  { pattern: /\b(chest pain|retrosternal|substernal|precordial|chest pressure|chest tightness|angina)\b/i, codes: ['E_53', 'E_55_@_V_101', 'E_55_@_V_29'] },
-  { pattern: /\b(chest pain at rest|rest angina|pain at rest)\b/i, codes: ['E_14', 'E_53', 'E_55_@_V_101'] },
-  { pattern: /\b(worsened over the last 2 weeks|crescendo|progressively less effort)\b/i, codes: ['E_13'] },
-  { pattern: /\b(pleuritic|worse.{0,20}(deep breath|inspiration|inhaling|breathing in))\b/i, codes: ['E_220', 'E_53'] },
-  { pattern: /\b(lean(ing)? forward|relieved sitting forward|better leaning forward)\b/i, codes: ['E_33'] },
-  { pattern: /\b(orthopnea|worse lying down|worse supine|alleviated sitting up|two pillows)\b/i, codes: ['E_217'] },
-  { pattern: /\b(paroxysmal nocturnal|wake.{0,15}up at night.{0,15}(choking|breath))\b/i, codes: ['E_67'] },
-  { pattern: /\b(exertional|worse.{0,15}(exertion|exercise|effort).{0,20}relieved.{0,15}rest)\b/i, codes: ['E_218'] },
-  { pattern: /\b(shortness of breath|dyspnea|breathless|difficulty breathing|air hunger)\b/i, codes: ['E_66'] },
-  { pattern: /\b(out of breath with minimal|dyspnea on minimal)\b/i, codes: ['E_64', 'E_66'] },
-  { pattern: /\b(palpitation|heart racing|tachycardia|rapid heart|pounding heart)\b/i, codes: ['E_155'] },
-  { pattern: /\b(irregularly irregular|chaotic rhythm|disorganized heart|atrial fib)\b/i, codes: ['E_164', 'E_155'] },
-  { pattern: /\b(syncope|fainted|lost consciousness|passed out|blacked out)\b/i, codes: ['E_159'] },
-  { pattern: /\b(lightheaded|presyncope|about to faint|dizzy|vertigo)\b/i, codes: ['E_82', 'E_76'] },
-  { pattern: /\b(cough|coughing)\b/i, codes: ['E_201'] },
-  { pattern: /\b(productive cough|purulent sputum|colored sputum|yellow phlegm|green phlegm|mucopurulent)\b/i, codes: ['E_77', 'E_201'] },
-  { pattern: /\b(hemoptysis|coughing up blood|blood-streaked sputum|blood in sputum)\b/i, codes: ['E_45', 'E_201'] },
-  { pattern: /\b(coughing fits|paroxysmal cough|intense coughing)\b/i, codes: ['E_203', 'E_201'] },
-  { pattern: /\b(whooping cough|inspiratory whoop)\b/i, codes: ['E_202', 'E_112', 'E_203'] },
-  { pattern: /\b(vomit.{0,15}after coughing|post-tussive emesis|posttussive vomiting)\b/i, codes: ['E_166', 'E_203'] },
-  { pattern: /\b(wheez(e|ing)|expiratory wheeze|bronchospasm)\b/i, codes: ['E_214'] },
-  { pattern: /\b(stridor|high[- ]pitched sound when breathing in|inspiratory stridor|barking)\b/i, codes: ['E_194'] },
-  { pattern: /\b(hoarse|hoarseness|dysphonia|muffled voice|voice.{0,10}deeper)\b/i, codes: ['E_212'] },
-  { pattern: /\b(drooling|sialorrhea|excessive saliva)\b/i, codes: ['E_190'] },
-  { pattern: /\b(dysphagia|odynophagia|difficulty swallowing|pain swallowing)\b/i, codes: ['E_65'] },
-  { pattern: /\b(sore throat|pharyngitis|throat pain)\b/i, codes: ['E_97', 'E_53', 'E_55_@_V_148'] },
-  { pattern: /\b(runny nose|rhinorrhea|nasal congestion|stuffy nose|coryza)\b/i, codes: ['E_181'] },
-  { pattern: /\b(greenish|yellowish nasal|purulent nasal|purulent rhinorrhea)\b/i, codes: ['E_182', 'E_181'] },
-  { pattern: /\b(anosmia|hyposmia|lost.{0,12}sense of smell|loss of smell)\b/i, codes: ['E_103'] },
-  { pattern: /\b(itchy eyes|ocular pruritus|itching in one or both eyes)\b/i, codes: ['E_170'] },
-  { pattern: /\b(itchy nose|itchy throat|palatal itch)\b/i, codes: ['E_169'] },
-  { pattern: /\b(tearing|lacrimation|watery eyes|excessive tears)\b/i, codes: ['E_127'] },
-  { pattern: /\b(red eye|conjunctivitis|ocular redness|uveitis)\b/i, codes: ['E_74'] },
-  { pattern: /\b(ear pain|otalgia|earache)\b/i, codes: ['E_53', 'E_55_@_V_129', 'E_55_@_V_130'] },
-  { pattern: /\b(heartburn|acid reflux|regurgitation|burning.{0,20}stomach.{0,20}throat|bitter taste)\b/i, codes: ['E_173', 'E_54_@_V_181', 'E_55_@_V_197'] },
-  { pattern: /\b(worse after eating|postprandial)\b/i, codes: ['E_215'] },
-  { pattern: /\b(hematemesis|thrown up blood|vomiting blood|coffee[- ]ground)\b/i, codes: ['E_210'] },
-  { pattern: /\b(vomited several times|forceful retching|recurrent vomiting)\b/i, codes: ['E_211', 'E_148'] },
-  { pattern: /\b(nausea|nauseous|feel like vomiting)\b/i, codes: ['E_148'] },
-  { pattern: /\b(melena|black tarry stool|stools.{0,10}black)\b/i, codes: ['E_140'] },
-  { pattern: /\b(hematochezia|bright red blood in stool|blood clots in stool)\b/i, codes: ['E_179'] },
-  { pattern: /\b(diarrhea|loose stools|frequent stools)\b/i, codes: ['E_51'] },
-  { pattern: /\b(pale stools|acholic|dark urine|obstructive jaundice)\b/i, codes: ['E_188'] },
-  { pattern: /\b(groin pain|inguinal bulge|inguinal pain|scrotal swelling)\b/i, codes: ['E_53', 'E_55_@_V_16', 'E_55_@_V_17', 'E_221'] },
-  { pattern: /\b(worse with coughing|lifting a weight|straining|valsalva)\b/i, codes: ['E_221'] },
-  { pattern: /\b(ptosis|drooping eyelid|hard time opening.{0,15}eyelid)\b/i, codes: ['E_172'] },
-  { pattern: /\b(diplopia|double vision|seeing two images)\b/i, codes: ['E_52'] },
-  { pattern: /\b(dysarthria|slurred speech|difficulty articulating)\b/i, codes: ['E_63'] },
-  { pattern: /\b(weakness.{0,20}fatigue|fatigable weakness)\b/i, codes: ['E_90', 'E_84'] },
-  { pattern: /\b(weakness in both arms|symmetric limb weakness|ascending weakness|paraparesis|quadriparesis)\b/i, codes: ['E_84', 'E_176'] },
-  { pattern: /\b(tingling in the feet|numbness in feet|stocking[- ]glove|acral paresthesia)\b/i, codes: ['E_93', 'E_157', 'E_177'] },
-  { pattern: /\b(facial weakness|facial paralysis|facial palsy|bell's palsy)\b/i, codes: ['E_83', 'E_156'] },
-  { pattern: /\b(trismus|lockjaw|unable to open mouth)\b/i, codes: ['E_205'] },
-  { pattern: /\b(oculogyric|unable to control.{0,15}eyes|upward eye deviation)\b/i, codes: ['E_180'] },
-  { pattern: /\b(torticollis|neck spasm|turning head)\b/i, codes: ['E_192', 'E_193'] },
-  { pattern: /\b(tongue protrusion|keeping tongue in mouth)\b/i, codes: ['E_168'] },
-  { pattern: /\b(antipsychotic|haloperidol|metoclopramide|neuroleptic)\b/i, codes: ['E_15', 'E_147'] },
-  { pattern: /\b(panic|fear of dying|angor animi|about to die)\b/i, codes: ['E_111', 'E_75'] },
-  { pattern: /\b(detached from.{0,15}body|derealization|depersonalization)\b/i, codes: ['E_171'] },
-  { pattern: /\b(choking|suffocating)\b/i, codes: ['E_75'] },
-  { pattern: /\b(cluster headache|orbital pain|temple pain|periorbital)\b/i, codes: ['E_53', 'E_55_@_V_125', 'E_55_@_V_166', 'E_54_@_V_191', 'E_127'] },
-  { pattern: /\b(allergy exposure|ate peanuts|shellfish|bee sting|allergen|food allergy)\b/i, codes: ['E_42', 'E_12', 'E_226'] },
-  { pattern: /\b(tuna|mackerel|mahimahi|dark[- ]fleshed fish|swiss cheese|scombroid)\b/i, codes: ['E_187', 'E_92'] },
-  { pattern: /\b(flushing|cheeks suddenly turn red|facial flushing)\b/i, codes: ['E_92'] },
-  { pattern: /\b(hives|urticaria|rash|skin lesions|erythematous rash)\b/i, codes: ['E_129', 'E_130_@_V_157'] },
-  { pattern: /\b(swelling|angioedema|edema|swollen lips|swollen legs|ankle swelling|calf swelling)\b/i, codes: ['E_151'] },
-  { pattern: /\b(pallor|pale skin|paler than usual|anemic)\b/i, codes: ['E_154'] },
-  { pattern: /\b(heavy menstrual|menorrhagia)\b/i, codes: ['E_145'] },
-  { pattern: /\b(fatigue|exhausted|tired|lethargy)\b/i, codes: ['E_89'] },
-  { pattern: /\b(bedbound|stuck in bed|prostration)\b/i, codes: ['E_88', 'E_89'] },
-  { pattern: /\b(myalgia|muscle aches|diffuse muscle pain|body aches)\b/i, codes: ['E_144'] },
-  { pattern: /\b(lymph nodes|lymphadenopathy|swollen glands)\b/i, codes: ['E_9'] },
-  { pattern: /\b(mouth ulcers|oral ulcers|aphthous|mucosal sores)\b/i, codes: ['E_206'] },
-  { pattern: /\b(weight loss|unintentional weight loss|cachexia)\b/i, codes: ['E_162', 'E_174'] },
-  { pattern: /\b(loss of appetite|anorexia|early satiety)\b/i, codes: ['E_161', 'E_32'] },
-  { pattern: /\b(confusion|disoriented|altered mental status|delirium)\b/i, codes: ['E_39'] },
-  { pattern: /\b(unusual bleeding|bruising|ecchymosis|hemorrhage|petechiae)\b/i, codes: ['E_178'] },
-  { pattern: /\b(ebola contact|ebola)\b/i, codes: ['E_73'] },
-  { pattern: /\b(dvt|deep vein thrombosis|immobility|recent surgery|active cancer)\b/i, codes: ['E_109', 'E_110', 'E_196', 'E_34'] },
-  { pattern: /\b(smoking|smoker|cigarettes|pack-years)\b/i, codes: ['E_79'] },
-  { pattern: /\b(copd|emphysema|chronic bronchitis)\b/i, codes: ['E_123'] },
-  { pattern: /\b(asthma|bronchodilator|inhaler)\b/i, codes: ['E_124'] },
-  { pattern: /\b(hypertension|high blood pressure|\bhtn\b)\b/i, codes: ['E_104'] },
-  { pattern: /\b(diabetes|diabetic|\bdm2?\b)\b/i, codes: ['E_69'] },
-  { pattern: /\b(high cholesterol|hyperlipidemia|dyslipidemia|\bhld\b)\b/i, codes: ['E_105'] },
-  { pattern: /\b(heart failure|\bchf\b)\b/i, codes: ['E_106'] },
-  { pattern: /\b(unprotected sex|hiv exposure|iv drug)\b/i, codes: ['E_115', 'E_189', 'E_61'] }
-];
+const PATHOLOGY_ORDER_SETS = {
+  anaphylaxis: {
+    workupPathway: 'anaphylaxis_resuscitation',
+    systemOnePathway: 'airway_laryngoscopy_abg',
+    orderSetTitle: 'Anaphylaxis Resuscitation & Airway Stabilization Order Set',
+    disposition: 'Resuscitation Bay · Continuous Cardiorespiratory & Airway Monitoring',
+    urgentOrders: [
+      'IM Epinephrine 0.3–0.5 mg (1:1000) anterolateral thigh STAT (repeat q5–15m PRN)',
+      'Immediate airway assessment, high-flow O2, supine positioning w/ leg elevation & isotonic IVF bolus'
+    ],
+    diagnosticWorkup: [
+      'Continuous telemetry, SpO2, NIBP q5m, and serum tryptase (within 1–3h of onset)'
+    ],
+    therapeutics: [
+      'IV/PO H1 + H2 antihistamines (Diphenhydramine + Famotidine) + IV Methylprednisolone',
+      'Nebulized SABA (Albuterol) if persistent bronchospasm or wheezing'
+    ],
+    returnPrecautions: [
+      'Monitor >=4–6h for biphasic anaphylaxis; prescribe 2-pack Epinephrine auto-injector and Allergy referral'
+    ],
+    contraindicatedOrAvoid: [
+      'Do not delay IM Epinephrine for antihistamines or corticosteroids'
+    ]
+  },
+  epiglottitis: {
+    workupPathway: 'epiglottitis_airway_emergency',
+    systemOnePathway: 'airway_laryngoscopy_abg',
+    orderSetTitle: 'Acute Epiglottitis Airway Emergency Order Set',
+    disposition: 'Resuscitation / OR Airway Standby · ENT & Anesthesia STAT',
+    urgentOrders: [
+      'Keep patient upright in position of comfort; mobilize ENT & Anesthesia for difficult-airway standby',
+      'Controlled fiberoptic nasolaryngoscopy in OR/resuscitation suite; humidified O2'
+    ],
+    diagnosticWorkup: [
+      'Blood cultures ×2 after airway secured; lateral soft-tissue neck radiograph only if stable'
+    ],
+    therapeutics: [
+      'IV Ceftriaxone 2 g STAT (or Cefotaxime) + Vancomycin if MRSA risk + IV Dexamethasone'
+    ],
+    returnPrecautions: [
+      'ICU admission for continuous airway monitoring until supraglottic edema resolves'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid agitating oral exam, tongue blade depression, or forcing supine posture'
+    ]
+  },
+  croup: {
+    workupPathway: 'croup_airway_protocol',
+    systemOnePathway: 'airway_laryngoscopy_abg',
+    orderSetTitle: 'Acute Croup (Laryngotracheobronchitis) Airway Order Set',
+    disposition: 'Urgent ED / Acute Observation · SpO2 & Stridor Monitoring',
+    urgentOrders: [
+      'Nebulized racemic epinephrine if inspiratory stridor at rest or marked retractions',
+      'Keep calm/upright with blow-by humidified O2 as needed for hypoxemia'
+    ],
+    diagnosticWorkup: [
+      'Clinical diagnosis; pulse oximetry and Westley Croup Score reassessment at 30–60 min'
+    ],
+    therapeutics: [
+      'Single-dose Dexamethasone 0.6 mg/kg PO/IM/IV (max 10–16 mg)'
+    ],
+    returnPrecautions: [
+      'Observe >=3–4h post-racemic dose for rebound stridor; return STAT for drooling or cyanosis'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid routine chest radiography or antibiotics in classic viral croup'
+    ]
+  },
+  larygospasm: {
+    workupPathway: 'laryngospasm_airway_protocol',
+    systemOnePathway: 'airway_laryngoscopy_abg',
+    orderSetTitle: 'Acute Laryngospasm Airway Clearance & Trigger Control Order Set',
+    disposition: 'Resuscitation / Acute Airway Observation · Continuous SpO2 & EtCO2',
+    urgentOrders: [
+      'Jaw thrust / Larson maneuver, gentle positive-pressure CPAP with 100% O2, suction secretions',
+      'Prepare airway cart & ENT/Anesthesia standby if refractory glottic closure'
+    ],
+    diagnosticWorkup: [
+      'Continuous pulse oximetry, capnography, and post-event laryngoscopy if recurrent'
+    ],
+    therapeutics: [
+      'Humidified oxygen, treat underlying reflux (PPI) or irritant trigger; inhaled bronchodilator if bronchospasm'
+    ],
+    returnPrecautions: [
+      'Monitor for post-obstructive negative-pressure pulmonary edema; ENT/SLP follow-up'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid aggressive blind suctioning that triggers vagal glottic spasm'
+    ]
+  },
+  urti: {
+    workupPathway: 'urti_outpatient_supportive',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Uncomplicated Viral URTI Outpatient Supportive Care Plan',
+    disposition: 'Outpatient / Primary Care Self-Care',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Clinical diagnosis; supportive observation without routine laboratory or radiographic testing'
+    ],
+    therapeutics: [
+      'Oral hydration, acetaminophen/ibuprofen PRN for fever or myalgias, isotonic saline nasal spray',
+      'Honey/dextromethorphan or lozenges for symptomatic cough relief'
+    ],
+    returnPrecautions: [
+      'Return for persistent fever >3–5 days, shortness of breath, chest pain, or worsening after day 7'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid routine systemic antibiotics for uncomplicated viral upper respiratory infection'
+    ]
+  },
+  viral_pharyngitis: {
+    workupPathway: 'viral_pharyngitis_outpatient',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Acute Pharyngitis Outpatient Evaluation & Supportive Plan',
+    disposition: 'Outpatient / Primary Care Clinic',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Modified Centor (McIsaac) clinical score; Rapid Antigen Detection Test (RADT) only if Centor >= 2'
+    ],
+    therapeutics: [
+      'Warm saline gargles, oral analgesics (ibuprofen/acetaminophen), oral hydration',
+      'Targeted penicillin/amoxicillin only if GAS RADT or throat culture confirms bacterial pharyngitis'
+    ],
+    returnPrecautions: [
+      'Return immediately for muffled voice, inability to swallow secretions, trismus, or neck swelling'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid empiric antibiotics when viral features (cough, rhinorrhea, conjunctivitis) predominate'
+    ]
+  },
+  acute_otitis_media: {
+    workupPathway: 'acute_otitis_media_outpatient',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Acute Otitis Media Outpatient Management Plan',
+    disposition: 'Outpatient / Urgent Care Clinic',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Pneumatic otoscopy confirming tympanic membrane bulging, erythema, and middle-ear effusion'
+    ],
+    therapeutics: [
+      'Scheduled analgesia (acetaminophen or ibuprofen); watchful waiting vs. high-dose Amoxicillin if severe/bilateral'
+    ],
+    returnPrecautions: [
+      'Return for postauricular tenderness, persistent fever >48–72h, vertigo, or headache'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid routine decongestants or antihistamines for middle-ear effusion'
+    ]
+  },
+  acute_laryngitis: {
+    workupPathway: 'acute_laryngitis_outpatient',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Acute Viral Laryngitis Outpatient Voice-Rest Plan',
+    disposition: 'Outpatient / Primary Care Clinic',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Clinical evaluation of dysphonia; refer for outpatient ENT stroboscopy only if hoarseness persists >4 weeks'
+    ],
+    therapeutics: [
+      'Relative voice rest (avoid whispering), steam/humidification, hydration, antipyretic analgesics'
+    ],
+    returnPrecautions: [
+      'Seek urgent care if breathing difficulty, noisy inspiration, or inability to swallow develops'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid routine oral corticosteroids or systemic antibiotics in uncomplicated acute viral laryngitis'
+    ]
+  },
+  allergic_sinusitis: {
+    workupPathway: 'allergic_sinusitis_outpatient',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Allergic Rhinosinusitis Outpatient Control Plan',
+    disposition: 'Outpatient / Primary Care Clinic',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Clinical allergy & nasal mucosa assessment; reserve allergen IgE panel for refractory cases'
+    ],
+    therapeutics: [
+      'Intranasal corticosteroid spray (Fluticasone/Mometasone) daily + 2nd-gen non-sedating oral antihistamine (Cetirizine/Loratadine)',
+      'Isotonic saline nasal irrigation and aeroallergen trigger mitigation'
+    ],
+    returnPrecautions: [
+      'Return for high fever, unilateral facial swelling, visual changes, or symptoms >10 days'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid topical nasal decongestants >3 days (rhinitis medicamentosa risk)'
+    ]
+  },
+  acute_rhinosinusitis: {
+    workupPathway: 'rhinosinusitis_outpatient',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Acute Rhinosinusitis Outpatient Management Plan',
+    disposition: 'Outpatient / Primary Care Clinic',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Clinical assessment for viral (<10d) vs. acute bacterial rhinosinusitis (>=10d or double-sickening)'
+    ],
+    therapeutics: [
+      'Saline nasal irrigation, intranasal corticosteroid, oral analgesics; Amoxicillin-Clavulanate only if bacterial criteria met'
+    ],
+    returnPrecautions: [
+      'Return urgently for periorbital edema, diplopia, severe frontal headache, or altered mental status'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid routine sinus CT imaging or early antibiotics for symptoms <10 days without severe onset'
+    ]
+  },
+  chronic_rhinosinusitis: {
+    workupPathway: 'chronic_rhinosinusitis_outpatient',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Chronic Rhinosinusitis Outpatient Maintenance Plan',
+    disposition: 'Outpatient Primary Care / ENT Follow-Up',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Outpatient ENT nasal endoscopy or low-dose non-contrast sinus CT if refractory to medical therapy'
+    ],
+    therapeutics: [
+      'Daily high-volume saline nasal irrigation + topical intranasal corticosteroid spray; evaluate polyps/asthma overlap'
+    ],
+    returnPrecautions: [
+      'Return for acute orbital pain, vision changes, or high fever'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid repeated short antibiotic courses without endoscopic or imaging evidence of bacterial superinfection'
+    ]
+  },
+  possible_nstemi_stemi: {
+    workupPathway: 'acs_ischemic_ruleout',
+    systemOnePathway: 'ecg_troponin_cath',
+    orderSetTitle: 'Acute Coronary Syndrome (STEMI / NSTEMI) Order Set',
+    disposition: 'Emergency Department Cardiac Bay · Continuous Telemetry & Cath Lab Standby',
+    urgentOrders: [
+      'STAT 12-Lead ECG (<10 min of arrival); activate Cardiac Cath Lab immediately if STEMI',
+      'Chewable Aspirin 162–325 mg STAT (unless contraindicated), IV access ×2, continuous telemetry'
+    ],
+    diagnosticWorkup: [
+      'Serial 0h / 1h High-Sensitivity Cardiac Troponin I/T delta protocol',
+      'Portable CXR (evaluate pulmonary edema/mediastinum), CBC, BMP, PT/INR, aPTT, Lipid panel, Bedside POCUS'
+    ],
+    therapeutics: [
+      'Sublingual/IV Nitroglycerin for ongoing ischemic pain (if SBP > 90 mmHg & no RV infarct/PDE5i)',
+      'Anticoagulation (Heparin/Enoxaparin) + P2Y12 inhibitor + high-intensity Statin per Cardiology/TIMI risk'
+    ],
+    returnPrecautions: [
+      'Immediate defibrillator pads & ACLS readiness for ventricular arrhythmia or cardiogenic shock'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid NSAIDs (other than Aspirin) and premature discharge before serial troponin clearance'
+    ]
+  },
+  unstable_angina: {
+    workupPathway: 'acs_ischemic_ruleout',
+    systemOnePathway: 'ecg_troponin_cath',
+    orderSetTitle: 'Unstable Angina / Acute Ischemic Rule-Out Order Set',
+    disposition: 'Emergency Department Cardiac Telemetry / Inpatient Cardiology',
+    urgentOrders: [
+      'STAT 12-Lead ECG (<10 min), Chewable Aspirin 162–325 mg, continuous cardiac telemetry'
+    ],
+    diagnosticWorkup: [
+      'Serial 0h / 1h High-Sensitivity Troponin, BMP, CBC, Lipid panel, Portable CXR, Echocardiogram'
+    ],
+    therapeutics: [
+      'Sublingual Nitroglycerin PRN, Beta-blocker if normotensive, Anticoagulation + Cardiology consult for early invasive strategy'
+    ],
+    returnPrecautions: [
+      'Escalate immediately if recurrent rest angina, dynamic ST changes, or troponin elevation develops'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid outpatient exercise stress testing while active rest/crescendo angina is present'
+    ]
+  },
+  stable_angina: {
+    workupPathway: 'stable_angina_ischemic',
+    systemOnePathway: 'ecg_troponin_cath',
+    orderSetTitle: 'Stable Angina Ischemic Evaluation & Guideline Therapy Order Set',
+    disposition: 'Cardiology Evaluation / Accelerated Chest Pain Unit',
+    urgentOrders: [
+      '12-Lead ECG to exclude acute ST-T ischemic changes'
+    ],
+    diagnosticWorkup: [
+      'Baseline CBC, CMP, Lipid panel, HbA1c, and outpatient Exercise/Pharmacologic Stress Echo or Coronary CTA'
+    ],
+    therapeutics: [
+      'Aspirin 81 mg daily, high-intensity Statin, Beta-blocker (or CCB) for antianginal control, SL Nitroglycerin PRN'
+    ],
+    returnPrecautions: [
+      'Instruct patient to seek emergency care immediately if chest pain occurs at rest or lasts >15 min'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid attributing new-onset or accelerating symptoms to stable angina without ECG/troponin exclusion'
+    ]
+  },
+  acute_pulmonary_edema: {
+    workupPathway: 'acute_pulmonary_edema_chf',
+    systemOnePathway: 'ctpa_chest_imaging',
+    orderSetTitle: 'Acute Decompensated Heart Failure & Pulmonary Edema Order Set',
+    disposition: 'Resuscitation / ED Critical Care · Upright Posture & Continuous Monitoring',
+    urgentOrders: [
+      'Sit patient upright; initiate Non-Invasive Ventilation (BiPAP/CPAP) for respiratory distress/hypoxemia',
+      'IV Furosemide 40–80 mg STAT + IV Nitroglycerin infusion if hypertensive (SBP > 110 mmHg)'
+    ],
+    diagnosticWorkup: [
+      'Portable CXR (alveolar edema/cardiomegaly), Bedside POCUS (bilateral B-lines, LV EF), BNP/NT-proBNP',
+      '12-Lead ECG, serial hs-Troponin (rule out ischemic trigger), BMP, ABG/VBG, Strict I&Os'
+    ],
+    therapeutics: [
+      'Titrate loop diuretic & vasodilator to respiratory relief and urine output; treat arrhythmia/ACS trigger'
+    ],
+    returnPrecautions: [
+      'Intubate early if worsening hypercapnia, exhaustion, or cardiogenic shock develops'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid aggressive IV fluid boluses or acute negative-inotrope beta-blocker loading during flash edema'
+    ]
+  },
+  pericarditis: {
+    workupPathway: 'pericarditis_antiinflammatory',
+    systemOnePathway: 'ecg_troponin_cath',
+    orderSetTitle: 'Acute Pericarditis Diagnostic & Anti-Inflammatory Order Set',
+    disposition: 'Urgent Cardiology / ED Evaluation (Admit if Effusion, Fever >38°C, or Tamponade)',
+    urgentOrders: [
+      '12-Lead ECG (diffuse concave ST elevation & PR depression) + Bedside POCUS to exclude pericardial effusion/tamponade'
+    ],
+    diagnosticWorkup: [
+      'hs-Troponin (exclude myopericarditis), CRP, ESR, CBC, BMP, Transthoracic Echocardiogram, CXR'
+    ],
+    therapeutics: [
+      'High-dose NSAID (Ibuprofen 600 mg TID w/ PPI gastroprotection) + Colchicine 0.5–0.6 mg BID × 3 months',
+      'Strict physical exertion restriction until symptoms and CRP normalize'
+    ],
+    returnPrecautions: [
+      'Return STAT for hypotension, worsening dyspnea, dizziness, or muffled heart sounds (tamponade)'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid routine systemic corticosteroids as first-line therapy (increases recurrence risk)'
+    ]
+  },
+  myocarditis: {
+    workupPathway: 'myocarditis_telemetry',
+    systemOnePathway: 'ecg_troponin_cath',
+    orderSetTitle: 'Suspected Myocarditis Inpatient Telemetry & Cardiology Order Set',
+    disposition: 'Inpatient Telemetry / Cardiac Care Unit · Cardiology Consult',
+    urgentOrders: [
+      'Continuous telemetry monitoring for arrhythmia/heart block; 12-Lead ECG STAT'
+    ],
+    diagnosticWorkup: [
+      'Serial hs-Troponin, BNP/NT-proBNP, CRP/ESR, Viral respiratory/enteroviral PCR, Transthoracic Echocardiogram, Cardiac MRI'
+    ],
+    therapeutics: [
+      'Supportive hemodynamic monitoring, guideline heart-failure therapy if reduced EF, strict exercise restriction >=3–6 mo'
+    ],
+    returnPrecautions: [
+      'Escalate to ICU/mechanical circulatory support if cardiogenic shock or sustained VT develops'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid high-dose NSAIDs in acute myocarditis (may worsen myocardial injury) and avoid competitive exertion'
+    ]
+  },
+  psvt: {
+    workupPathway: 'arrhythmia_svt_cardioversion',
+    systemOnePathway: 'ecg_troponin_cath',
+    orderSetTitle: 'Supraventricular Tachycardia (PSVT) Acute Conversion Order Set',
+    disposition: 'Emergency Department Monitored Bay · Defibrillator Pads Ready',
+    urgentOrders: [
+      '12-Lead ECG + continuous rhythm strip; synchronized cardioversion (50–100J) immediately if unstable',
+      'If stable: Modified Valsalva maneuver -> IV Adenosine 6 mg rapid push (then 12 mg PRN) via large proximal IV'
+    ],
+    diagnosticWorkup: [
+      'Post-conversion 12-Lead ECG (evaluate pre-excitation/WPW delta wave), BMP, Mg2+, TSH, Troponin if chest pain'
+    ],
+    therapeutics: [
+      'IV Diltiazem or Metoprolol if refractory to Adenosine and no pre-excitation; Cardiology/EP follow-up'
+    ],
+    returnPrecautions: [
+      'Return for syncope, chest pain, or sustained palpitations unresponsive to vagal maneuvers'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid AV-nodal blockers if wide-complex irregular tachycardia / WPW atrial fibrillation is suspected'
+    ]
+  },
+  atrial_fibrillation: {
+    workupPathway: 'arrhythmia_afib_rate_control',
+    systemOnePathway: 'ecg_troponin_cath',
+    orderSetTitle: 'Atrial Fibrillation Rate/Rhythm & Stroke Prevention Order Set',
+    disposition: 'Emergency Department Monitored Bay / Cardiology Evaluation',
+    urgentOrders: [
+      '12-Lead ECG confirming irregularly irregular rhythm without P waves; synchronized cardioversion if hemodynamically unstable'
+    ],
+    diagnosticWorkup: [
+      'CBC, BMP, Magnesium, TSH/Free T4, Troponin if ischemic symptoms, Transthoracic Echocardiogram'
+    ],
+    therapeutics: [
+      'Rate control (IV/PO Metoprolol or Diltiazem) targeting HR < 110 bpm; assess CHA2DS2-VASc & HAS-BLED for anticoagulation (DOAC)'
+    ],
+    returnPrecautions: [
+      'Return STAT for focal neurological deficits, syncope, chest pain, or worsening dyspnea'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid electrical/pharmacologic cardioversion without TEE or >=3 wks anticoagulation if onset >48h or unknown'
+    ]
+  },
+  pulmonary_embolism: {
+    workupPathway: 'pulmonary_embolism_vte',
+    systemOnePathway: 'ctpa_chest_imaging',
+    orderSetTitle: 'Acute Pulmonary Embolism (PE) Risk-Stratification & Anticoagulation Order Set',
+    disposition: 'Emergency Department Acute Bay · Continuous Pulse Oximetry & Telemetry',
+    urgentOrders: [
+      'Wells PE stratification; initiate empiric therapeutic anticoagulation (LMWH/UFH) if high clinical probability & no bleed risk',
+      'Supplemental O2 for SpO2 < 92%; Pertinent PERT activation if massive/submassive RV strain'
+    ],
+    diagnosticWorkup: [
+      'CT Pulmonary Angiography (CTPA) (or V/Q scan if contrast-allergic/renal failure)',
+      'Bedside POCUS (RV dilation/McConnell sign), Bilateral Lower-Extremity Venous Duplex, hs-Troponin, BNP, D-dimer, CBC/BMP/Coags'
+    ],
+    therapeutics: [
+      'Therapeutic anticoagulation (DOAC/LMWH/UFH); systemic thrombolysis or catheter thrombectomy if hypotensive/massive PE'
+    ],
+    returnPrecautions: [
+      'Monitor closely for hemodynamic collapse, syncope, or bleeding complications on anticoagulation'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid delaying anticoagulation pending imaging in high-probability unstable PE'
+    ]
+  },
+  spontaneous_pneumothorax: {
+    workupPathway: 'spontaneous_pneumothorax_pleural',
+    systemOnePathway: 'ctpa_chest_imaging',
+    orderSetTitle: 'Spontaneous Pneumothorax Decompression & Thoracic Order Set',
+    disposition: 'Emergency Department Acute Bay · Thoracic Surgery / Tube Thoracostomy Readiness',
+    urgentOrders: [
+      'Needle decompression (2nd ICS MCL or 4th/5th ICS AAL) / finger thoracostomy STAT if tension physiology',
+      'High-flow supplemental O2; needle aspiration or small-bore pigtail chest tube if large (>=2–3 cm) or symptomatic'
+    ],
+    diagnosticWorkup: [
+      'Upright Inspiratory Chest Radiograph (CXR) or Bedside Lung Ultrasound (absent lung sliding / lung point)'
+    ],
+    therapeutics: [
+      'IV analgesia, water-seal suction drainage if chest tube placed; serial repeat CXR at 4–6h'
+    ],
+    returnPrecautions: [
+      'Prohibit air travel and scuba diving until complete radiographic resolution and thoracic clearance'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid positive-pressure ventilation before pleural decompression if pneumothorax is suspected'
+    ]
+  },
+  bronchospasm_acute_asthma_exacerbation: {
+    workupPathway: 'asthma_exacerbation_bronchodilator',
+    systemOnePathway: 'airway_laryngoscopy_abg',
+    orderSetTitle: 'Acute Asthma Exacerbation Bronchodilator & Steroid Order Set',
+    disposition: 'Emergency Department Acute Respiratory Bay · Continuous SpO2',
+    urgentOrders: [
+      'Inhaled SABA (Albuterol 2.5–5 mg) + Ipratropium 0.5 mg nebulized q20min × 3',
+      'Systemic corticosteroid STAT (Prednisone 40–60 mg PO or Methylprednisolone 60–125 mg IV)'
+    ],
+    diagnosticWorkup: [
+      'Continuous pulse oximetry, Peak Expiratory Flow (PEF) pre/post bronchodilator, VBG/CXR only if severe/refractory'
+    ],
+    therapeutics: [
+      'IV Magnesium Sulfate 2 g over 20 min if severe/life-threatening exacerbation (PEF < 40%)',
+      'Targeted O2 to maintain SpO2 93–95%'
+    ],
+    returnPrecautions: [
+      'Discharge with asthma action plan, inhaled corticosteroid controller + SABA rescue, and 48h follow-up'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid sedatives/anxiolytics and routine antibiotics in uncomplicated asthma flare'
+    ]
+  },
+  acute_copd_exacerbation_infection: {
+    workupPathway: 'copd_exacerbation_niv',
+    systemOnePathway: 'airway_laryngoscopy_abg',
+    orderSetTitle: 'Acute COPD Exacerbation & NIV Respiratory Support Order Set',
+    disposition: 'Emergency Department Respiratory Bay / Observation',
+    urgentOrders: [
+      'Controlled O2 titrated to target SpO2 88–92%; initiate NIV (BiPAP) early if acute hypercapnic acidosis (pH < 7.35)',
+      'Nebulized Albuterol + Ipratropium + systemic Prednisone 40 mg PO/IV × 5 days'
+    ],
+    diagnosticWorkup: [
+      'PA/Lat CXR (rule out pneumonia/pneumothorax), ABG or VBG (assess PaCO2/pH), CBC, BMP, BNP/Troponin'
+    ],
+    therapeutics: [
+      'Guideline empiric antibiotic (Azithromycin or Doxycycline) if increased sputum purulence + volume/dyspnea'
+    ],
+    returnPrecautions: [
+      'Monitor mental status and repeat blood gas 1–2h after starting NIV; intubate if worsening acidosis'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid uncontrolled high-flow O2 (>92% SpO2) that worsens V/Q mismatch and hypercapnia'
+    ]
+  },
+  pneumonia: {
+    workupPathway: 'pneumonia_cap_workup',
+    systemOnePathway: 'ctpa_chest_imaging',
+    orderSetTitle: 'Community-Acquired Pneumonia (CAP) Workup & CURB-65 Order Set',
+    disposition: 'CURB-65 Stratified (Outpatient if 0–1 · Ward if 2 · ICU if >=3)',
+    urgentOrders: [
+      'Supplemental O2 if SpO2 < 92%; isotonic IVF resuscitation if hypotensive/septic'
+    ],
+    diagnosticWorkup: [
+      'PA & Lateral Chest Radiograph (CXR) or Lung US, Pulse Oximetry',
+      'CBC w/ diff, BMP, Procalcitonin; Blood cultures ×2 & sputum culture if inpatient/severe'
+    ],
+    therapeutics: [
+      'Guideline CAP antimicrobials (Outpatient: Amoxicillin/Doxycycline or Macrolide/Beta-lactam if comorbid; Inpatient: Ceftriaxone + Azithromycin or Respiratory Fluoroquinolone)'
+    ],
+    returnPrecautions: [
+      'Return STAT for worsening dyspnea, inability to tolerate PO, confusion, or persistent fever >48–72h'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid delaying first antibiotic dose >4h in hospitalized/septic pneumonia'
+    ]
+  },
+  bronchiolitis: {
+    workupPathway: 'bronchiolitis_supportive',
+    systemOnePathway: 'ctpa_chest_imaging',
+    orderSetTitle: 'Acute Bronchiolitis Airway Clearance & Hydration Order Set',
+    disposition: 'Acute Observation / Inpatient Ward if Hypoxemic or Poor PO Intake',
+    urgentOrders: [
+      'Gentle nasal suctioning and supplemental O2 (HFNC if moderate-severe work of breathing) for SpO2 < 90%'
+    ],
+    diagnosticWorkup: [
+      'Continuous pulse oximetry, respiratory rate & hydration assessment; RSV/viral PCR if cohorting needed'
+    ],
+    therapeutics: [
+      'IV/NG hydration if poor oral feeding; supportive fever control'
+    ],
+    returnPrecautions: [
+      'Monitor for apnea, nasal flaring, grunting, or <50% normal fluid intake'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid routine albuterol, systemic corticosteroids, or antibiotics in typical viral bronchiolitis'
+    ]
+  },
+  bronchitis: {
+    workupPathway: 'bronchitis_outpatient',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Acute Bronchitis Outpatient Supportive Order Set',
+    disposition: 'Outpatient / Primary Care Clinic',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Clinical diagnosis; obtain CXR only if abnormal vital signs (HR >100, RR >24, T >38°C) or focal lung exam'
+    ],
+    therapeutics: [
+      'Supportive hydration, humidified air, honey/antitussive PRN, SABA inhaler only if wheezing'
+    ],
+    returnPrecautions: [
+      'Counsel that cough commonly lasts 2–3 weeks; return for high fever, dyspnea, or hemoptysis'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid routine empiric antibiotics in uncomplicated acute bronchitis'
+    ]
+  },
+  whooping_cough: {
+    workupPathway: 'whooping_cough_pertussis',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Pertussis (Whooping Cough) Droplet Isolation & Macrolide Order Set',
+    disposition: 'Droplet Isolation (5 Days) · Outpatient or Pediatric Inpatient Obs if Apnea/Cyanosis',
+    urgentOrders: [
+      'Initiate Droplet Isolation precautions immediately; continuous SpO2 monitoring if post-tussive cyanosis'
+    ],
+    diagnosticWorkup: [
+      'Nasopharyngeal swab for Bordetella pertussis PCR & culture; CBC w/ diff (lymphocytosis check)'
+    ],
+    therapeutics: [
+      'Azithromycin 5-day course (or TMP-SMX if macrolide-intolerant) + post-exposure prophylaxis for close/household contacts'
+    ],
+    returnPrecautions: [
+      'Notify Public Health Department; return STAT for apneic spells, post-tussive dehydration, or respiratory distress'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid delaying isolation/macrolide therapy while awaiting PCR confirmation in classic paroxysmal whoop'
+    ]
+  },
+  tuberculosis: {
+    workupPathway: 'tuberculosis_airborne',
+    systemOnePathway: 'ctpa_chest_imaging',
+    orderSetTitle: 'Suspected Pulmonary Tuberculosis Airborne Isolation & RIPE Order Set',
+    disposition: 'Airborne Isolation (Negative-Pressure Room / N95) · Public Health Alert',
+    urgentOrders: [
+      'Place patient in Airborne Isolation (AIIR negative-pressure room) with surgical mask on patient & N95 for staff'
+    ],
+    diagnosticWorkup: [
+      'PA & Lateral CXR (apical cavitation/infiltrate), 3× induced sputum AFB smears/cultures + MTB/RIF NAAT PCR',
+      'Baseline HIV 4th-gen screen, CMP/LFTs, CBC, visual acuity/color check prior to Ethambutol'
+    ],
+    therapeutics: [
+      '4-drug RIPE initiation (Rifampin, Isoniazid, Pyrazinamide, Ethambutol) + Pyridoxine (Vitamin B6) under ID/Public Health'
+    ],
+    returnPrecautions: [
+      'Report to Public Health TB control for DOT and contact tracing'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid fluoroquinolone monotherapy before ruling out TB (masks diagnosis and induces resistance)'
+    ]
+  },
+  pulmonary_neoplasm: {
+    workupPathway: 'pulmonary_neoplasm_oncology',
+    systemOnePathway: 'ctpa_chest_imaging',
+    orderSetTitle: 'Suspected Pulmonary Neoplasm Staging & Tissue Diagnosis Order Set',
+    disposition: 'Urgent Pulmonology / Thoracic Oncology Referral (Admit if Obstruction/SVC/Hypercalcemia)',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Contrast CT Chest & Upper Abdomen (liver/adrenal staging), CBC, CMP (calcium, Alk Phos, LFTs)',
+      'Bronchoscopy / EBUS or CT-guided core biopsy referral + PET-CT staging'
+    ],
+    therapeutics: [
+      'Smoking cessation support, symptom/pain control, treat post-obstructive infection or hypercalcemia if present'
+    ],
+    returnPrecautions: [
+      'Return STAT for massive hemoptysis, acute stridor, facial/arm plethora (SVC syndrome), or severe confusion'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid delaying cross-sectional CT staging when hemoptysis + weight loss + smoking history coexist'
+    ]
+  },
+  bronchiectasis: {
+    workupPathway: 'bronchiectasis_pulmonary',
+    systemOnePathway: 'ctpa_chest_imaging',
+    orderSetTitle: 'Bronchiectasis HRCT & Airway Clearance Order Set',
+    disposition: 'Outpatient Pulmonology (Inpatient if Hypoxemic Flare or Hemoptysis)',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'High-Resolution CT (HRCT) Chest without contrast, Sputum bacterial + AFB/NTM fungal cultures, Spirometry'
+    ],
+    therapeutics: [
+      'Targeted airway clearance therapy (oscillatory PEP, chest physiotherapy, nebulized hypertonic saline)',
+      'Culture-guided antimicrobials (covering Pseudomonas if colonized) during acute exacerbations'
+    ],
+    returnPrecautions: [
+      'Return urgently for frank hemoptysis, fever, or worsening resting dyspnea'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid chronic inhaled corticosteroids unless comorbid asthma/ABPA is confirmed'
+    ]
+  },
+  panic_attack: {
+    workupPathway: 'panic_attack_outpatient',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Acute Panic Episode Reassurance & Outpatient Behavioral Plan',
+    disposition: 'Quiet Outpatient Bay · Supportive Reassurance & Primary Care Follow-Up',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Complete vital signs and pulse oximetry (SpO2)',
+      '12-Lead ECG if chest pain or palpitations present; POC glucose & TSH only if atypical presentation'
+    ],
+    therapeutics: [
+      'Calm reassurance, paced diaphragmatic breathing coaching, CBT & outpatient behavioral health follow-up'
+    ],
+    returnPrecautions: [
+      'Return for persistent chest pressure, syncope, focal weakness, or acute suicidal ideation'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid unnecessary invasive testing or high-radiation chest imaging when vital signs and exam are reassuring'
+    ]
+  },
+  acute_dystonic_reactions: {
+    workupPathway: 'acute_dystonia_anticholinergic',
+    systemOnePathway: 'neuro_emg_lp_head_ct',
+    orderSetTitle: 'Acute Drug-Induced Dystonia Anticholinergic Reversal Order Set',
+    disposition: 'Emergency Department Urgent Bay · Airway Observation',
+    urgentOrders: [
+      'Diphenhydramine 25–50 mg IV/IM or Benztropine 1–2 mg IV/IM STAT; assess airway/laryngeal involvement'
+    ],
+    diagnosticWorkup: [
+      'Medication reconciliation for dopamine-receptor antagonists (antipsychotics, metoclopramide, prochlorperazine)'
+    ],
+    therapeutics: [
+      'Hold offending neuroleptic/antiemetic agent; prescribe oral Diphenhydramine or Benztropine × 48–72h to prevent recurrence'
+    ],
+    returnPrecautions: [
+      'Return immediately for recurrent neck spasm, oculogyric crisis, tongue protrusion, or stridor'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid re-exposing patient to the offending dopamine antagonist without Psychiatry/Prescriber review'
+    ]
+  },
+  cluster_headache: {
+    workupPathway: 'cluster_headache_acute',
+    systemOnePathway: 'neuro_emg_lp_head_ct',
+    orderSetTitle: 'Acute Cluster Headache High-Flow O2 & Triptan Abortive Order Set',
+    disposition: 'Urgent ED / Outpatient Neurology Bay',
+    urgentOrders: [
+      '100% High-Flow Oxygen (12–15 L/min via non-rebreather mask × 15–20 min) STAT + Sumatriptan 6 mg SC (or intranasal)'
+    ],
+    diagnosticWorkup: [
+      'Focused cranial nerve & Horner syndrome exam; MRI Brain w/ pituitary/cavernous views if first lifetime attack or atypical'
+    ],
+    therapeutics: [
+      'Transitional Prednisone taper + Verapamil prophylaxis initiation (obtain baseline ECG prior to Verapamil)'
+    ],
+    returnPrecautions: [
+      'Return for fever, neck stiffness, papilledema, or persistent focal neurologic deficit'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid opioid analgesics and avoid triptans in uncontrolled hypertension or coronary/cerebrovascular disease'
+    ]
+  },
+  guillain_barr_syndrome: {
+    workupPathway: 'gbs_neuromuscular_icu',
+    systemOnePathway: 'neuro_emg_lp_head_ct',
+    orderSetTitle: 'Guillain-Barré Syndrome (GBS) Neuromuscular & ICU Monitoring Order Set',
+    disposition: 'Inpatient Neurology / ICU Stepdown · Serial Respiratory Mechanics',
+    urgentOrders: [
+      'Measure Forced Vital Capacity (FVC) & Negative Inspiratory Force (NIF) q2–4h (intubate if FVC <20 mL/kg or NIF >-30 cmH2O)',
+      'Continuous telemetry for autonomic instability (brady/tachyarrhythmias, labile BP)'
+    ],
+    diagnosticWorkup: [
+      'Lumbar Puncture (CSF albuminocytologic dissociation: elevated protein, normal WBC)',
+      'Electrodiagnostic Nerve Conduction Study / EMG; BMP, CK, Campylobacter/CMV/EBV serology as indicated'
+    ],
+    therapeutics: [
+      'Early IVIG (0.4 g/kg/day × 5 days) OR Plasmapheresis (PLEX); DVT prophylaxis & neuropathic pain control'
+    ],
+    returnPrecautions: [
+      'Immediate ICU escalation for bulbar weakness, aspiration, or declining FVC/NIF'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid succinylcholine (hyperkalemia risk) and avoid corticosteroids (ineffective in GBS)'
+    ]
+  },
+  myasthenia_gravis: {
+    workupPathway: 'myasthenia_gravis_workup',
+    systemOnePathway: 'neuro_emg_lp_head_ct',
+    orderSetTitle: 'Myasthenia Gravis Bulbar/Respiratory & Antibody Order Set',
+    disposition: 'Urgent Neurology Consultation (ICU if Myasthenic Crisis / Dyspnea)',
+    urgentOrders: [
+      'Serial FVC & NIF bedside respiratory mechanics if dyspnea, dysphagia, or dysarthria present'
+    ],
+    diagnosticWorkup: [
+      'Serum Anti-AChR, Anti-MuSK, and Anti-LRP4 autoantibodies; Contrast Chest CT (evaluate thymoma)',
+      'Repetitive Nerve Stimulation (RNS) / Single-Fiber EMG; Thyroid function panel'
+    ],
+    therapeutics: [
+      'Pyridostigmine trial (hold if intubated); IVIG or Plasmapheresis (PLEX) + steroids for myasthenic crisis'
+    ],
+    returnPrecautions: [
+      'Avoid precipitating drugs (aminoglycosides, fluoroquinolones, MgSO4, beta-blockers); return STAT for dyspnea/choking'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid neuromuscular-blocking triggers (aminoglycosides, magnesium, macrolides) during acute weakness'
+    ]
+  },
+  boerhaave: {
+    workupPathway: 'boerhaave_surgical_gi',
+    systemOnePathway: 'gi_endoscopy_contrast_ct',
+    orderSetTitle: 'Boerhaave Esophageal Rupture Resuscitation & Surgical Order Set',
+    disposition: 'Emergent Thoracic Surgery / ICU Resuscitation · Strict NPO',
+    urgentOrders: [
+      'Strict NPO, 2× large-bore IVs, isotonic IVF resuscitation, STAT Thoracic Surgery consult',
+      'Broad-spectrum IV antibiotics (Piperacillin-Tazobactam or Meropenem + Fluconazole) + IV Pantoprazole'
+    ],
+    diagnosticWorkup: [
+      'CT Chest/Abdomen w/ water-soluble oral contrast (Gastrografin) esophagography',
+      'Portable CXR (pneumomediastinum, left pleural effusion), Type & Screen, CBC, CMP, Serum Lactate, Blood cultures ×2'
+    ],
+    therapeutics: [
+      'Emergent surgical repair / endoscopic stenting or drainage per Thoracic Surgery + IV analgesia'
+    ],
+    returnPrecautions: [
+      'Immediate hemodynamic/sepsis monitoring in Surgical ICU'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid oral intake, blind NG tube insertion, or barium oral contrast (mediastinitis risk)'
+    ]
+  },
+  spontaneous_rib_fracture: {
+    workupPathway: 'spontaneous_rib_fracture_msk',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Spontaneous / Cough-Induced Rib Fracture Analgesia & CXR Order Set',
+    disposition: 'Outpatient / Urgent Care · Pulmonary Toilet & Pain Control',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Upright PA & Lateral Chest Radiograph (CXR) to rule out underlying pneumothorax, hemothorax, or infiltrate',
+      'Evaluate cough etiology and bone mineral density (DEXA / Ca2+ / Vitamin D) if atraumatic fragility fracture'
+    ],
+    therapeutics: [
+      'Scheduled multimodal analgesia (Acetaminophen + NSAID / topical lidocaine patch), incentive spirometry q1–2h awake',
+      'Targeted cough suppression if post-tussive rib stress fracture'
+    ],
+    returnPrecautions: [
+      'Return immediately for acute shortness of breath, fever, productive sputum, or dizziness'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid circumferential chest taping or rib binders (impairs deep inspiration and promotes atelectasis)'
+    ]
+  },
+  gerd: {
+    workupPathway: 'gerd_outpatient',
+    systemOnePathway: 'gi_endoscopy_contrast_ct',
+    orderSetTitle: 'Gastroesophageal Reflux Disease (GERD) Evaluation & PPI Order Set',
+    disposition: 'Outpatient Primary Care / GI (ECG First if Acute Chest Pain)',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      '12-Lead ECG +/- hs-Troponin if acute chest pain presentation to exclude cardiac ischemia',
+      'Reserve outpatient upper GI endoscopy for alarm features (dysphagia, weight loss, GI bleeding, age >60)'
+    ],
+    therapeutics: [
+      'Empiric PPI (Omeprazole 20 mg daily 30 min pre-breakfast × 4–8 wks), antacid/alginate PRN',
+      'Head-of-bed elevation, avoid late meals (<3h pre-sleep), limit caffeine/alcohol/trigger foods'
+    ],
+    returnPrecautions: [
+      'Return urgently for exertional chest pressure, diaphoresis, dysphagia, black stools, or vomiting blood'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid dismissing atypical chest pain as reflux without cardiac screening in older/risk-factor patients'
+    ]
+  },
+  inguinal_hernia: {
+    workupPathway: 'inguinal_hernia_surgical',
+    systemOnePathway: 'gi_endoscopy_contrast_ct',
+    orderSetTitle: 'Inguinal Hernia Surgical Reducibility & Imaging Order Set',
+    disposition: 'Outpatient General Surgery (Emergent NPO/Surgery if Incarcerated/Strangulated)',
+    urgentOrders: [
+      'Immediate bedside exam for reducibility, erythema, severe tenderness, or bowel obstruction signs (NPO + IVF if incarcerated)'
+    ],
+    diagnosticWorkup: [
+      'Groin Ultrasound (or CT Abdomen/Pelvis w/ contrast if obstruction/strangulation suspected)',
+      'CBC, BMP, Serum Lactate if acute pain, vomiting, or irreducible mass'
+    ],
+    therapeutics: [
+      'Gentle manual reduction only if non-strangulated (<4h); elective vs. emergent surgical herniorrhaphy consult'
+    ],
+    returnPrecautions: [
+      'Return STAT for irreducible bulge, escalating groin pain, skin discoloration, fever, or bilious vomiting'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid forceful taxis/reduction if skin erythema, fever, leukocytosis, or suspected strangulation is present'
+    ]
+  },
+  pancreatic_neoplasm: {
+    workupPathway: 'pancreatic_neoplasm_workup',
+    systemOnePathway: 'gi_endoscopy_contrast_ct',
+    orderSetTitle: 'Suspected Pancreatic Neoplasm Multiphasic CT & GI/Oncology Order Set',
+    disposition: 'Urgent GI / Hepatobiliary Surgery & Oncology Workup',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Multiphasic Pancreatic-Protocol Contrast CT Abdomen/Pelvis',
+      'CMP (AST/ALT/Alk Phos/Total & Direct Bilirubin), Serum Lipase, CBC, Coagulation panel, CA 19-9',
+      'GI referral for EUS-FNA tissue diagnosis (+/- ERCP biliary stenting if obstructive jaundice/cholangitis)'
+    ],
+    therapeutics: [
+      'Multimodal analgesia, pancreatic enzyme replacement if steatorrhea, nutrition & oncology coordination'
+    ],
+    returnPrecautions: [
+      'Return STAT for fever/rigors with jaundice (cholangitis), intractable vomiting, or GI bleeding'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid attributing painless jaundice or acholic stools + weight loss to benign dyspepsia'
+    ]
+  },
+  ebola: {
+    workupPathway: 'ebola_vhf_isolation',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Viral Hemorrhagic Fever (Ebola) Strict Isolation & Supportive Order Set',
+    disposition: 'Strict VHF Isolation (Negative-Pressure Room · PAPR/PPE) · Public Health Alert',
+    urgentOrders: [
+      'Immediate strict contact/droplet/airborne VHF isolation + full barrier PPE/PAPR; notify Infection Control & CDC/Public Health STAT',
+      'Aggressive isotonic IVF & electrolyte replacement; monitor for hemorrhagic/hypovolemic shock'
+    ],
+    diagnosticWorkup: [
+      'BSL-4 Filovirus RT-PCR via public health reference lab; dedicated closed-system POC CBC, BMP, LFTs, coags & Malaria RDT'
+    ],
+    therapeutics: [
+      'Approved monoclonal antibody therapy (Inmazeb or Ebanga) per ID/CDC + ICU organ & hemodynamic support'
+    ],
+    returnPrecautions: [
+      'Maintain strict exposure log, waste containment, and public health contact tracing'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid routine phlebotomy transport or invasive procedures without dedicated VHF biosafety containment'
+    ]
+  },
+  scombroid_food_poisoning: {
+    workupPathway: 'scombroid_antihistamine',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Scombroid Histamine Toxicity Antihistamine & Supportive Order Set',
+    disposition: 'Urgent Care / ED Observation (2–4h) · Public Health Foodborne Report',
+    urgentOrders: [
+      'H1 + H2 receptor blockade STAT (Diphenhydramine 25–50 mg IV/PO + Famotidine 20 mg IV/PO)',
+      'Isotonic IVF bolus if vasodilatory hypotension; inhaled SABA if bronchospasm'
+    ],
+    diagnosticWorkup: [
+      'Dietary history (tuna, mackerel, mahi-mahi, dark-fleshed fish within 10–90 min); monitor vitals & SpO2'
+    ],
+    therapeutics: [
+      'Continue oral H1/H2 antihistamines for 24–48h until flushing, headache, and GI symptoms resolve'
+    ],
+    returnPrecautions: [
+      'Reassure patient condition is histamine toxicity (not true fish IgE allergy); notify local health department'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid unnecessary long-term fish-allergy labeling when scombroid toxidrome is confirmed'
+    ]
+  },
+  localized_edema: {
+    workupPathway: 'localized_edema_dvt_eval',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Localized Edema DVT Rule-Out & Venous/Systemic Order Set',
+    disposition: 'Outpatient Urgent Imaging / Vascular Evaluation',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Unilateral limb: Wells DVT score + Compression Venous Duplex Ultrasound +/- age-adjusted D-dimer',
+      'Bilateral/dependent: BMP, Urinalysis, LFTs, BNP, medication review (calcium-channel blockers)'
+    ],
+    therapeutics: [
+      'Therapeutic anticoagulation (DOAC) if DVT confirmed; leg elevation & compression stockings if venous insufficiency'
+    ],
+    returnPrecautions: [
+      'Return STAT for acute dyspnea, pleuritic chest pain, hemoptysis, or rapidly spreading erythema/fever'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid starting empiric diuretics for unilateral limb swelling before ruling out DVT'
+    ]
+  },
+  hiv_initial_infection: {
+    workupPathway: 'hiv_acute_retroviral',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Acute Retroviral Syndrome (HIV) Diagnostic & Rapid ART Order Set',
+    disposition: 'Outpatient Infectious Disease / Primary Care Rapid Linkage',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      '4th-Generation HIV-1/2 Ag/Ab immunoassay + quantitative HIV-1 RNA viral load PCR (window-period sensitive)',
+      'Comprehensive STI panel (RPR, GC/CT NAAT), Hepatitis B/C serologies, CBC w/ diff, CMP/LFTs'
+    ],
+    therapeutics: [
+      'Rapid ART initiation linkage (Infectious Disease), CD4/genotype baseline, partner notification & transmission counseling'
+    ],
+    returnPrecautions: [
+      'Return urgently for severe headache, photophobia/neck stiffness, dyspnea, or inability to tolerate PO'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid relying on antibody-only rapid HIV tests during acute seroconversion illness'
+    ]
+  },
+  influenza: {
+    workupPathway: 'influenza_outpatient_antiviral',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Acute Influenza Antiviral & Supportive Care Order Set',
+    disposition: 'Outpatient / Primary Care (Admit if Hypoxemic or High-Risk Decompensation)',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Multiplex Respiratory Viral PCR (Influenza A/B, SARS-CoV-2, RSV); pulse oximetry'
+    ],
+    therapeutics: [
+      'Oseltamivir 75 mg PO BID × 5 days if within 48h of onset, hospitalized, or high-risk; hydration & acetaminophen/ibuprofen'
+    ],
+    returnPrecautions: [
+      'Return STAT for shortness of breath, chest pain, persistent high fever >3–4 days, or recurrence after initial improvement (secondary bacterial pneumonia)'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid aspirin in pediatric/adolescent influenza (Reye syndrome risk) and avoid routine antibiotics without bacterial superinfection'
+    ]
+  },
+  chagas: {
+    workupPathway: 'chagas_parasitic_workup',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Chagas Disease (Trypanosoma cruzi) Serology & Cardiac Screen Order Set',
+    disposition: 'Outpatient Infectious Disease & Cardiology Evaluation',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'Trypanosoma cruzi IgG serology ×2 assays (or blood PCR/smear if acute phase); CBC, CMP',
+      '12-Lead ECG (evaluate RBBB, LAFB, AV block) + Transthoracic Echocardiogram'
+    ],
+    therapeutics: [
+      'Infectious Disease consultation for Benznidazole or Nifurtimox antiparasitic therapy'
+    ],
+    returnPrecautions: [
+      'Return STAT for syncope, palpitations, chest pain, or progressive dysphagia/constipation'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid missing baseline ECG/Echocardiogram screening for occult Chagasic cardiomyopathy'
+    ]
+  },
+  anemia: {
+    workupPathway: 'anemia_hematology_workup',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Anemia Etiology & Hematologic Deficiency Order Set',
+    disposition: 'Outpatient Primary Care / Hematology (ED Transfusion if Symptomatic/Unstable)',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'CBC w/ MCV/RDW, Reticulocyte count, Peripheral blood smear, Serum Iron, Ferritin, TIBC, Vitamin B12 & Folate',
+      'Source evaluation (gynecologic bleeding history, FOBT/GI endoscopy referral if iron deficiency)'
+    ],
+    therapeutics: [
+      'Targeted replacement (oral/IV iron, B12, or folate) tailored to smear/ferritin indices; PRBC transfusion if Hgb <7 or hemodynamic symptoms'
+    ],
+    returnPrecautions: [
+      'Return STAT for syncope, chest pain, melena, hematemesis, or severe resting dyspnea'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid empiric iron supplementation without confirming iron deficiency and investigating occult GI blood loss'
+    ]
+  },
+  sle: {
+    workupPathway: 'sle_autoimmune_workup',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Systemic Lupus Erythematosus (SLE) Autoimmune & Renal Order Set',
+    disposition: 'Outpatient Rheumatology (Admit if Lupus Nephritis, Serositis, or CNS Flare)',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'ANA, anti-dsDNA, anti-Smith, Complement C3/C4, ESR, CRP, CBC w/ diff, CMP',
+      'Urinalysis w/ microscopy & Urine Protein-to-Creatinine Ratio (UPCR) to screen for lupus nephritis'
+    ],
+    therapeutics: [
+      'Rheumatology referral for Hydroxychloroquine initiation/optimization +/- short corticosteroid bridge for active flare'
+    ],
+    returnPrecautions: [
+      'Return STAT for chest pain (pericarditis/PE), hemoptysis, foamy urine/edema, or new neurologic symptoms'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid live-attenuated vaccines during active immunosuppression and avoid prolonged high-dose steroids without Rheum plan'
+    ]
+  },
+  sarcoidosis: {
+    workupPathway: 'sarcoidosis_multisystem_workup',
+    systemOnePathway: 'targeted_serology_cbc_outpatient',
+    orderSetTitle: 'Sarcoidosis Multisystem Staging & Organ Screen Order Set',
+    disposition: 'Outpatient Pulmonology / Multispecialty Evaluation',
+    urgentOrders: [],
+    diagnosticWorkup: [
+      'PA & Lateral CXR / Chest CT (bilateral hilar lymphadenopathy), Serum ACE, Serum Calcium & 25-OH/1,25-(OH)2 Vitamin D',
+      'Pulmonary Function Tests (spirometry + DLCO), 12-Lead ECG (conduction block screen), Ophthalmologic slit-lamp exam, CMP/Urinalysis'
+    ],
+    therapeutics: [
+      'Pulmonology consultation for EBUS-TBNA tissue biopsy confirmation; systemic corticosteroids only if symptomatic/organ-threatening'
+    ],
+    returnPrecautions: [
+      'Return STAT for syncope, palpitations, vision loss/eye pain, or progressive dyspnea'
+    ],
+    contraindicatedOrAvoid: [
+      'Avoid empiric steroids before excluding mycobacterial/fungal granulomatous infection'
+    ]
+  }
+};
+
+export const CLINICAL_ORDER_SETS = { ...LEGACY_ORDER_SETS };
+for (const entry of Object.values(PATHOLOGY_ORDER_SETS)) {
+  if (!CLINICAL_ORDER_SETS[entry.workupPathway]) {
+    CLINICAL_ORDER_SETS[entry.workupPathway] = {
+      title: entry.orderSetTitle,
+      disposition: entry.disposition,
+      orders: [...entry.urgentOrders, ...entry.diagnosticWorkup, ...entry.therapeutics]
+    };
+  }
+}
+
+export function computeClinicalEsiLevel(winner, cdrs) {
+  const sev = winner?.ddxSeverity ?? 4;
+  if (sev === 1 || (cdrs?.hasCriticalRedFlag && sev <= 2)) return 1;
+  if (
+    sev === 2 ||
+    cdrs?.hasCriticalRedFlag ||
+    (cdrs?.heartPathway?.score ?? 0) >= 4 ||
+    (cdrs?.wellsPe?.score ?? 0) >= 4.5
+  ) {
+    return 2;
+  }
+  if (sev === 3 || (cdrs?.curb65?.score ?? 0) >= 2) return 3;
+  if (sev === 4) return 4;
+  return 5;
+}
+
+const BENIGN_ENT_IDS = new Set([
+  'urti',
+  'viral_pharyngitis',
+  'acute_otitis_media',
+  'acute_laryngitis',
+  'allergic_sinusitis',
+  'acute_rhinosinusitis',
+  'chronic_rhinosinusitis'
+]);
+
+const CARDIAC_PATHWAY_IDS = new Set([
+  'acs_ischemic_ruleout',
+  'stable_angina_ischemic',
+  'pericarditis_antiinflammatory',
+  'myocarditis_telemetry',
+  'acute_pulmonary_edema_chf',
+  'arrhythmia_svt_cardioversion',
+  'arrhythmia_afib_rate_control',
+  'anaphylaxis_resuscitation',
+  'boerhaave_surgical_gi'
+]);
+
+export function resolveClinicalOrderSet({ winner, cdrs, esiLevel, telemetry, evidences = [] } = {}) {
+  const winnerId = winner?.id || 'urti';
+  const evidenceSet = new Set(
+    [
+      ...(evidences || []).map((e) => (typeof e === 'string' ? e : e?.code || '')),
+      ...(telemetry?.normalizedFeatures?.baseCodes || []),
+      ...(telemetry?.normalizedFeatures?.featureTokens || [])
+    ]
+      .filter(Boolean)
+      .map((c) => String(c).split('_@_')[0])
+  );
+
+  const effectiveEsi = esiLevel ?? cdrs?.estimatedEsiLevel ?? computeClinicalEsiLevel(winner, cdrs);
+  const template = PATHOLOGY_ORDER_SETS[winnerId];
+  const fallbackSys = {
+    cardiovascular: 'ecg_troponin_cath',
+    respiratory_pulmonary: 'ctpa_chest_imaging',
+    ent_upper_airway: 'targeted_serology_cbc_outpatient',
+    neurological_psychiatric: 'neuro_emg_lp_head_ct',
+    gastrointestinal_thoracic: 'gi_endoscopy_contrast_ct',
+    infectious_immunologic_hematologic: 'targeted_serology_cbc_outpatient'
+  };
+  const fallbackSysKey = fallbackSys[winner?.organSystem] || 'targeted_serology_cbc_outpatient';
+  const legacyFallback = LEGACY_ORDER_SETS[fallbackSysKey] || LEGACY_ORDER_SETS.targeted_serology_cbc_outpatient;
+
+  let resolved = template
+    ? {
+        workupPathway: template.workupPathway,
+        systemOnePathway: template.systemOnePathway,
+        orderSetTitle: template.orderSetTitle,
+        disposition: template.disposition,
+        urgentOrders: [...template.urgentOrders],
+        diagnosticWorkup: [...template.diagnosticWorkup],
+        therapeutics: [...template.therapeutics],
+        returnPrecautions: [...template.returnPrecautions],
+        contraindicatedOrAvoid: [...template.contraindicatedOrAvoid]
+      }
+    : {
+        workupPathway: fallbackSysKey,
+        systemOnePathway: fallbackSysKey,
+        orderSetTitle: legacyFallback.title,
+        disposition: legacyFallback.disposition,
+        urgentOrders: [],
+        diagnosticWorkup: [...legacyFallback.orders],
+        therapeutics: [],
+        returnPrecautions: ['Return immediately for worsening symptoms, dyspnea, syncope, or hemodynamic instability'],
+        contraindicatedOrAvoid: []
+      };
+
+  // Dynamic Stable Angina acuity stratification
+  if (winnerId === 'stable_angina' && ((cdrs?.heartPathway?.score ?? 0) >= 4 || effectiveEsi <= 2)) {
+    resolved.disposition = 'Emergency Department Cardiac Telemetry (HEART >= 4 / High-Risk Rule-Out)';
+    resolved.urgentOrders = [
+      'STAT 12-Lead ECG (<10 min) and Chewable Aspirin 162–325 mg',
+      ...resolved.urgentOrders.filter((o) => !/12-Lead ECG/i.test(o))
+    ];
+    resolved.diagnosticWorkup = [
+      'Serial 0h / 1h High-Sensitivity Cardiac Troponin rule-out prior to stress testing',
+      ...resolved.diagnosticWorkup
+    ];
+  }
+
+  // Dynamic Pericarditis fever / effusion escalation
+  if (winnerId === 'pericarditis' && (evidenceSet.has('E_91') || effectiveEsi <= 2)) {
+    resolved.disposition = 'Emergency Department Monitored Bay / Inpatient Cardiology (High-Risk Feature: Fever/Effusion)';
+  }
+
+  // Dynamic Pneumonia CURB-65 stratification
+  if (winnerId === 'pneumonia') {
+    const curb = cdrs?.curb65?.score ?? 0;
+    if (curb >= 3) {
+      resolved.disposition = `ICU / Critical Care Admission (CURB-65 ${curb}/4 · Severe CAP)`;
+    } else if (curb >= 2) {
+      resolved.disposition = `Inpatient Medical Ward Admission (CURB-65 ${curb}/4 · Moderate CAP)`;
+    } else {
+      resolved.disposition = `Outpatient / ED Discharge with 48h Follow-Up (CURB-65 ${curb}/4 · Low Risk)`;
+    }
+  }
+
+  // Acuity & Red-Flag Override 1: Airway obstruction / Stridor (E_194)
+  const hasAirwayRedFlag =
+    evidenceSet.has('E_194') || (cdrs?.redFlags || []).some((rf) => /stridor|airway obstruction/i.test(rf));
+  if (
+    hasAirwayRedFlag &&
+    winnerId !== 'anaphylaxis' &&
+    winnerId !== 'epiglottitis' &&
+    winnerId !== 'croup' &&
+    winnerId !== 'larygospasm' &&
+    winnerId !== 'ebola'
+  ) {
+    const epiBase = PATHOLOGY_ORDER_SETS.epiglottitis;
+    resolved = {
+      workupPathway: epiBase.workupPathway,
+      systemOnePathway: 'airway_laryngoscopy_abg',
+      orderSetTitle: BENIGN_ENT_IDS.has(winnerId)
+        ? 'Airway Red-Flag Escalation (Stridor) Stabilization Order Set'
+        : resolved.orderSetTitle,
+      disposition: 'Resuscitation / Airway Standby · ENT & Anesthesia STAT (Stridor Present)',
+      urgentOrders: [...epiBase.urgentOrders],
+      diagnosticWorkup: [...epiBase.diagnosticWorkup, ...resolved.diagnosticWorkup].slice(0, 5),
+      therapeutics: [...epiBase.therapeutics],
+      returnPrecautions: [...epiBase.returnPrecautions],
+      contraindicatedOrAvoid: [...epiBase.contraindicatedOrAvoid]
+    };
+  }
+
+  // Acuity & Red-Flag Override 2: Anaphylaxis allergen + airway/angioedema guard
+  const hasAnaphylaxisCluster =
+    evidenceSet.has('E_42') && (evidenceSet.has('E_66') || evidenceSet.has('E_214') || evidenceSet.has('E_151'));
+  if (
+    hasAnaphylaxisCluster &&
+    (winner?.ddxSeverity ?? 4) <= 2 &&
+    winnerId !== 'anaphylaxis' &&
+    winnerId !== 'scombroid_food_poisoning'
+  ) {
+    resolved.urgentOrders.unshift(
+      'IM Epinephrine 0.3–0.5 mg (1:1000) anterolateral thigh STAT if acute IgE anaphylaxis cannot be excluded'
+    );
+    resolved.disposition = 'Resuscitation Bay · Continuous Airway & Hemodynamic Monitoring';
+    resolved.systemOnePathway = 'airway_laryngoscopy_abg';
+  }
+
+  // Acuity & Red-Flag Override 3: Cardiac ischemia red flag on non-cardiac winner
+  const hasIschemicRedFlag =
+    (evidenceSet.has('E_14') && evidenceSet.has('E_50')) || (cdrs?.heartPathway?.score ?? 0) >= 4;
+  if (hasIschemicRedFlag && !CARDIAC_PATHWAY_IDS.has(resolved.workupPathway)) {
+    resolved.urgentOrders.unshift('STAT 12-Lead ECG (<10 min) & Aspirin 162–325 mg evaluation (HEART >= 4 / ACS Rule-Out)');
+    resolved.diagnosticWorkup.unshift('Serial 0h / 1h High-Sensitivity Cardiac Troponin I/T');
+    if (/Outpatient|Clinic|Self-Care/i.test(resolved.disposition)) {
+      resolved.disposition = 'Emergency Department Cardiac Rule-Out · Continuous Telemetry';
+    }
+  }
+
+  // Acuity & Red-Flag Override 4: High pretest PE red flag on non-PE winner
+  if (
+    (cdrs?.wellsPe?.score ?? 0) >= 4.5 &&
+    winnerId !== 'pulmonary_embolism' &&
+    winnerId !== 'anaphylaxis' &&
+    winnerId !== 'ebola'
+  ) {
+    resolved.diagnosticWorkup.unshift('CT Pulmonary Angiography (CTPA) & VTE risk stratification (Wells PE > 4.0)');
+    if (/Outpatient|Clinic|Self-Care/i.test(resolved.disposition)) {
+      resolved.disposition = 'Emergency Department Acute Bay · VTE / Pulmonary Embolism Rule-Out';
+    }
+  }
+
+  // Acuity & Red-Flag Override 5: Hemodynamic / Neuro / Bleeding red flags on otherwise ambulatory disposition
+  const hasSevereSymptomRedFlag =
+    evidenceSet.has('E_159') || evidenceSet.has('E_39') || evidenceSet.has('E_210') || evidenceSet.has('E_45');
+  if (hasSevereSymptomRedFlag && /Outpatient|Clinic|Self-Care/i.test(resolved.disposition)) {
+    resolved.disposition = 'Emergency Department / Acute Observation · Continuous Monitoring';
+    resolved.urgentOrders.unshift('Immediate hemodynamic vital signs, orthostatics, IV access & targeted stabilization');
+  }
+
+  const orders = [...resolved.urgentOrders, ...resolved.diagnosticWorkup, ...resolved.therapeutics];
+  return {
+    ...resolved,
+    title: resolved.orderSetTitle,
+    orders
+  };
+}
 
 // Concise clinician-friendly labels for DDXPlus codes so UI chips read like an EHR chart
 export const CLINICIAN_SHORT_LABELS = {
@@ -388,69 +1541,198 @@ export function ageToBucket(age = 42) {
   return 'geriatric';
 }
 
+function parseNormalizedEvidenceItem(item, defaultSource = 'chart') {
+  if (!item) return null;
+  if (typeof item === 'string') {
+    const raw = item.trim();
+    return raw ? { raw, source: defaultSource, span: null, confidence: null } : null;
+  }
+  if (typeof item === 'object' && item.code) {
+    const raw = String(item.code).trim();
+    return raw
+      ? {
+          raw,
+          source: item.source || defaultSource,
+          span: item.span ?? null,
+          confidence: item.confidence ?? null
+        }
+      : null;
+  }
+  return null;
+}
+
+const PAIN_CHILD_BASES = new Set(['E_54', 'E_55', 'E_57']);
+const RASH_CHILD_BASES = new Set(['E_130', 'E_131', 'E_132', 'E_133', 'E_134', 'E_135', 'E_136']);
+const EDEMA_CHILD_BASES = new Set(['E_152']);
+
 /**
- * Normalize raw evidence array + pertinent negatives + free-text HPI narrative (with NegEx negation support).
+ * Normalize structured evidence arrays, pertinent negatives, and System One extractedFindings.
+ * Note: `narrative` is accepted for caller compatibility and NEVER parsed via regex or static lexicons.
  */
 export function normalizePatientFeatures({
   evidences = [],
   presentCodes = [],
   absentEvidences = [],
   absentCodes = [],
-  narrative = '',
+  extractedFindings = null,
+  narrative: _ignoredNarrative = '',
   age = 45,
   sex = 'F'
 } = {}) {
   const tokenSet = new Set();
   const absentBaseSet = new Set();
+  const explicitPresentSet = new Set();
+  const clearedScalarBases = new Set();
+  const explicitValuedScalarBases = new Set();
+  const provenanceByBase = new Map();
 
   const rawPresentList = [...(evidences || []), ...(presentCodes || [])];
   const rawAbsentList = [...(absentEvidences || []), ...(absentCodes || [])];
 
-  for (const rawAbs of rawAbsentList) {
-    const base = String(rawAbs || '').trim().split('_@_')[0];
-    if (base && EVIDENCES_CATALOG[base]) {
-      absentBaseSet.add(base);
+  const clearBaseTokens = (base) => {
+    const prefix = `${base}_@_`;
+    tokenSet.delete(base);
+    for (const tok of [...tokenSet]) {
+      if (tok.startsWith(prefix)) {
+        tokenSet.delete(tok);
+      }
     }
-  }
+    provenanceByBase.delete(base);
+  };
 
-  for (const rawEv of rawPresentList) {
-    const ev = String(rawEv).trim();
-    if (!ev || ev === 'E_204_@_V_10') continue;
+  const clearValuedTokens = (base) => {
+    const prefix = `${base}_@_`;
+    for (const tok of [...tokenSet]) {
+      if (tok.startsWith(prefix)) {
+        tokenSet.delete(tok);
+      }
+    }
+  };
+
+  const addTokenWithMeta = (ev, metaInfo) => {
     const base = ev.split('_@_')[0];
-    if (absentBaseSet.has(base)) continue;
+    if (!base || !EVIDENCES_CATALOG[base]) return false;
+    const meta = EVIDENCES_CATALOG[base];
     tokenSet.add(base);
     if (ev.includes('_@_')) {
+      if (meta?.dataType === 'C') {
+        clearValuedTokens(base);
+      }
       const val = ev.split('_@_')[1];
-      const meta = EVIDENCES_CATALOG[base];
-      if (meta?.dataType === 'C' && /^\d+$/.test(val)) {
-        const vInt = parseInt(val, 10);
+      const vInt = Number(val);
+      if (meta?.dataType === 'C' && val !== '' && Number.isInteger(vInt) && String(vInt) === val) {
         const bVal = vInt >= 7 ? 'high' : vInt >= 4 ? 'mod' : 'low';
         tokenSet.add(`${base}_@_${bVal}`);
       } else {
         tokenSet.add(ev);
       }
     }
+    if (metaInfo && !provenanceByBase.has(base)) {
+      provenanceByBase.set(base, metaInfo);
+    }
+    return true;
+  };
+
+  for (const rawAbs of rawAbsentList) {
+    const parsed = parseNormalizedEvidenceItem(rawAbs, 'chart');
+    if (!parsed) continue;
+    const base = parsed.raw.split('_@_')[0];
+    if (base && EVIDENCES_CATALOG[base]) {
+      absentBaseSet.add(base);
+      provenanceByBase.set(base, {
+        source: parsed.source,
+        span: parsed.span,
+        confidence: parsed.confidence
+      });
+    }
   }
 
-  // NegEx-aware clinical HPI narrative parser: separates affirmed findings from negated clauses ("denies fever, no hemoptysis")
-  if (narrative && typeof narrative === 'string') {
-    const clauses = narrative.split(/[.;\n]+|,\s*(?=(?:denies|no\b|without|negative for|ruled out|reports|complains|presents|with|has|also))/i);
-    for (const clause of clauses) {
-      const isNegatedClause = /\b(denies|denied|no\s+|without\s+|negative\s+for|ruled\s+out|absent|not\s+having)\b/i.test(clause);
-      for (const rule of CLINICAL_SYNONYM_LEXICON) {
-        if (rule.pattern.test(clause)) {
-          for (const c of rule.codes) {
-            const base = c.split('_@_')[0];
-            if (isNegatedClause) {
-              if (!tokenSet.has(base)) {
-                absentBaseSet.add(base);
-              }
-            } else if (!absentBaseSet.has(base)) {
-              tokenSet.add(base);
-              if (c.includes('_@_')) tokenSet.add(c);
-            }
-          }
+  for (const rawEv of rawPresentList) {
+    const parsed = parseNormalizedEvidenceItem(rawEv, 'chart');
+    if (!parsed) continue;
+    const base = parsed.raw.split('_@_')[0];
+    if (!base || !EVIDENCES_CATALOG[base]) continue;
+    if (absentBaseSet.has(base)) continue;
+    if (parsed.raw === 'E_204_@_V_10') {
+      clearBaseTokens('E_204');
+      clearedScalarBases.add('E_204');
+      explicitPresentSet.add('E_204');
+      explicitValuedScalarBases.delete('E_204');
+      continue;
+    }
+    if (clearedScalarBases.has(base)) {
+      clearedScalarBases.delete(base);
+    }
+    explicitPresentSet.add(base);
+    if (parsed.raw.includes('_@_') && EVIDENCES_CATALOG[base]?.dataType === 'C') {
+      explicitValuedScalarBases.add(base);
+    }
+    addTokenWithMeta(parsed.raw, {
+      source: parsed.source,
+      span: parsed.span,
+      confidence: parsed.confidence
+    });
+  }
+
+  if (extractedFindings) {
+    const normalizedExtracted = Array.isArray(extractedFindings)
+      ? { present: extractedFindings, absent: [], antecedents: [] }
+      : extractedFindings;
+
+    for (const rawAbs of normalizedExtracted.absent || []) {
+      const parsed = parseNormalizedEvidenceItem(rawAbs, 'system_one');
+      if (!parsed) continue;
+      const base = parsed.raw.split('_@_')[0];
+      if (!base || !EVIDENCES_CATALOG[base]) continue;
+      if (explicitPresentSet.has(base)) continue;
+      absentBaseSet.add(base);
+      if (!provenanceByBase.has(base)) {
+        provenanceByBase.set(base, {
+          source: parsed.source,
+          span: parsed.span,
+          confidence: parsed.confidence
+        });
+      }
+    }
+
+    const extractedPositives = [
+      ...(normalizedExtracted.present || []),
+      ...(normalizedExtracted.antecedents || [])
+    ];
+    for (const rawPos of extractedPositives) {
+      const parsed = parseNormalizedEvidenceItem(rawPos, 'system_one');
+      if (!parsed) continue;
+      const base = parsed.raw.split('_@_')[0];
+      if (!base || !EVIDENCES_CATALOG[base]) continue;
+      if (absentBaseSet.has(base)) continue;
+      if (parsed.raw === 'E_204_@_V_10') {
+        if (!explicitPresentSet.has('E_204')) {
+          clearBaseTokens('E_204');
+          clearedScalarBases.add('E_204');
         }
+        continue;
+      }
+      if (clearedScalarBases.has(base)) continue;
+      if (
+        parsed.raw.includes('_@_') &&
+        EVIDENCES_CATALOG[base]?.dataType === 'C' &&
+        explicitValuedScalarBases.has(base)
+      ) {
+        continue;
+      }
+      const metaInfo = {
+        source: parsed.source,
+        span: parsed.span,
+        confidence: parsed.confidence
+      };
+      addTokenWithMeta(parsed.raw, metaInfo);
+
+      if (PAIN_CHILD_BASES.has(base) && !absentBaseSet.has('E_53')) {
+        addTokenWithMeta('E_53', metaInfo);
+      } else if (RASH_CHILD_BASES.has(base) && !absentBaseSet.has('E_129')) {
+        addTokenWithMeta('E_129', metaInfo);
+      } else if (EDEMA_CHILD_BASES.has(base) && !absentBaseSet.has('E_151')) {
+        addTokenWithMeta('E_151', metaInfo);
       }
     }
   }
@@ -469,6 +1751,7 @@ export function normalizePatientFeatures({
         const val = t.split('_@_')[1];
         return meta.values?.[val] || val;
       });
+    const prov = provenanceByBase.get(code);
     const entry = {
       code,
       label: meta.label,
@@ -476,7 +1759,10 @@ export function normalizePatientFeatures({
       question: meta.question,
       informationContent: meta.informationContent,
       globalFrequency: meta.globalFrequency,
-      details
+      details,
+      source: prov?.source || 'chart',
+      ...(prov?.span != null ? { span: prov.span } : {}),
+      ...(prov?.confidence != null ? { confidence: prov.confidence } : {})
     };
     if (meta.isAntecedent) {
       activeAntecedents.push(entry);
@@ -488,13 +1774,17 @@ export function normalizePatientFeatures({
   for (const code of absentBaseSet) {
     const meta = EVIDENCES_CATALOG[code];
     if (!meta) continue;
+    const prov = provenanceByBase.get(code);
     absentFindings.push({
       code,
       label: meta.label,
       clinicianLabel: getClinicianLabel(code),
       question: meta.question,
       informationContent: meta.informationContent,
-      isAntecedent: meta.isAntecedent
+      isAntecedent: meta.isAntecedent,
+      source: prov?.source || 'chart',
+      ...(prov?.span != null ? { span: prov.span } : {}),
+      ...(prov?.confidence != null ? { confidence: prov.confidence } : {})
     });
   }
 
@@ -515,6 +1805,42 @@ export function normalizePatientFeatures({
   };
 }
 
+const CHEST_PAIN_LOC_TOKENS = [
+  'E_55_@_V_101', // upper chest
+  'E_55_@_V_29',  // lower chest
+  'E_55_@_V_55',  // side of the chest(R)
+  'E_55_@_V_56',  // side of the chest(L)
+  'E_55_@_V_170', // posterior chest wall(R)
+  'E_55_@_V_171', // posterior chest wall(L)
+  'E_55_@_V_159', // breast(R)
+  'E_55_@_V_160'  // breast(L)
+];
+
+const LOWER_EXTREMITY_SWELL_TOKENS = new Set([
+  'E_152_@_V_23', 'E_152_@_V_24',
+  'E_152_@_V_34', 'E_152_@_V_35',
+  'E_152_@_V_43', 'E_152_@_V_44',
+  'E_152_@_V_47', 'E_152_@_V_48',
+  'E_152_@_V_51', 'E_152_@_V_52',
+  'E_152_@_V_72', 'E_152_@_V_73',
+  'E_152_@_V_92', 'E_152_@_V_93',
+  'E_152_@_V_97', 'E_152_@_V_98',
+  'E_152_@_V_99', 'E_152_@_V_100',
+  'E_152_@_V_105', 'E_152_@_V_106',
+  'E_152_@_V_119', 'E_152_@_V_120',
+  'E_152_@_V_131', 'E_152_@_V_132',
+  'E_152_@_V_133', 'E_152_@_V_134',
+  'E_152_@_V_135', 'E_152_@_V_136',
+  'E_152_@_V_144', 'E_152_@_V_145',
+  'E_152_@_V_149', 'E_152_@_V_150',
+  'E_152_@_V_164', 'E_152_@_V_165',
+  'E_152_@_V_172', 'E_152_@_V_173'
+]);
+
+const RASH_FOLLOWUP_CHILDREN = new Set(['E_130', 'E_131', 'E_132', 'E_133', 'E_134', 'E_135', 'E_136']);
+const PAIN_FOLLOWUP_CHILDREN = new Set(['E_54', 'E_55', 'E_56', 'E_57', 'E_58', 'E_59']);
+const EDEMA_FOLLOWUP_CHILDREN = new Set(['E_152']);
+
 /**
  * Evaluate Validated Clinical Decision Rules (CDRs) & Emergency Severity Index (ESI v4) in deterministic code:
  * - Modified HEART Pathway (Six et al., 2008)
@@ -528,7 +1854,11 @@ export function evaluateClinicalDecisionRules(normalized) {
   const age = normalized.age;
 
   // 1. Modified HEART Pathway (0..7 bedside history + risk factor pre-troponin score)
-  const hasChestPain = tokens.has('E_55_@_V_101') || tokens.has('E_55_@_V_29') || bases.has('E_14');
+  const hasChestPain =
+    CHEST_PAIN_LOC_TOKENS.some((t) => tokens.has(t)) ||
+    bases.has('E_14') ||
+    bases.has('E_218') ||
+    bases.has('E_13');
   const cvRiskCount = ['E_104', 'E_69', 'E_105', 'E_79', 'E_70', 'E_225', 'E_108'].filter((c) => bases.has(c)).length;
   let heartScore = 0;
   const heartCriteria = [];
@@ -559,7 +1889,12 @@ export function evaluateClinicalDecisionRules(normalized) {
   // 2. Wells Criteria for Pulmonary Embolism
   let wellsPeScore = 0;
   const wellsCriteria = [];
-  if (bases.has('E_109') || bases.has('E_151')) {
+  const e152Tokens = [...tokens].filter((t) => t.startsWith('E_152_@_'));
+  const hasLowerExtremityDvtSwelling =
+    e152Tokens.length > 0
+      ? e152Tokens.some((t) => LOWER_EXTREMITY_SWELL_TOKENS.has(t))
+      : bases.has('E_151') && !bases.has('E_42') && !bases.has('E_129');
+  if (bases.has('E_109') || hasLowerExtremityDvtSwelling) {
     wellsPeScore += 3.0;
     wellsCriteria.push('Clinical DVT signs or prior DVT/PE (+3.0)');
   }
@@ -742,10 +2077,11 @@ export function scoreAllPathologies(normalized, options = {}) {
       }
     }
 
-    if (completeness >= 0.75) {
+    const absentCoreWeight = Math.max(0, Math.min(1, (completeness - 0.45) / 0.45));
+    if (absentCoreWeight > 0) {
       for (const [fKey, pFd] of Object.entries(cond.featureProbs)) {
         if (!fKey.includes('_@_') && !seenTokens.has(fKey) && !deniedBases.has(fKey) && pFd > 0.35) {
-          logQmr += Math.log(1.0 - Math.min(0.95, pFd));
+          logQmr += absentCoreWeight * Math.log(1.0 - Math.min(0.95, pFd));
         }
       }
     }
@@ -805,18 +2141,139 @@ export function scoreAllPathologies(normalized, options = {}) {
 
   const candidateNextQuestions = [];
   const candidateCodes = new Set();
+  const hasActiveRash = seenBases.has('E_129') && !deniedBases.has('E_129');
+  const hasActivePain = seenBases.has('E_53') && !deniedBases.has('E_53');
+  const hasActiveEdema = seenBases.has('E_151') && !deniedBases.has('E_151');
+
   for (const c of topCandidates) {
     const condObj = CONDITION_BY_ID.get(c.id);
     for (const sCode of condObj?.allowedSymptoms || []) {
-      if (!seenBases.has(sCode) && !deniedBases.has(sCode) && sCode !== 'E_53' && sCode !== 'E_55') {
-        candidateCodes.add(sCode);
+      if (seenBases.has(sCode) || deniedBases.has(sCode) || sCode === 'E_53' || sCode === 'E_55') {
+        continue;
       }
+      if (RASH_FOLLOWUP_CHILDREN.has(sCode) && !hasActiveRash) continue;
+      if (PAIN_FOLLOWUP_CHILDREN.has(sCode) && !hasActivePain) continue;
+      if (EDEMA_FOLLOWUP_CHILDREN.has(sCode) && !hasActiveEdema) continue;
+      candidateCodes.add(sCode);
     }
   }
 
   for (const code of candidateCodes) {
     const evMeta = EVIDENCES_CATALOG[code];
     if (!evMeta) continue;
+
+    if (evMeta.dataType === 'M' || evMeta.dataType === 'C') {
+      const subKeySet = new Set();
+      for (const c of topCandidates) {
+        const condObj = CONDITION_BY_ID.get(c.id);
+        for (const k of Object.keys(condObj?.featureProbs || {})) {
+          if (k.startsWith(`${code}_@_`)) {
+            const vPart = k.slice(code.length + 3);
+            if (vPart !== 'V_11' && vPart !== 'V_123') subKeySet.add(k);
+          }
+        }
+      }
+
+      let bestIg = 0;
+      let bestMaxP = 0;
+      let bestTargetDisease = topCandidates[0]?.name || '';
+      const subKeyWeights = new Map();
+
+      for (const subKey of subKeySet) {
+        const pSubGivenD = topCandidates.map((c) => {
+          const condObj = CONDITION_BY_ID.get(c.id);
+          return Math.min(0.95, Math.max(0.02, condObj?.featureProbs?.[subKey] ?? 0.02));
+        });
+        const pSub = topProbs.reduce((s, p, i) => s + p * pSubGivenD[i], 0);
+        const pNotSub = 1 - pSub;
+        subKeyWeights.set(subKey, pSub);
+        if (pSub < 0.04 || pNotSub < 0.04) continue;
+
+        const postYes = topProbs.map((p, i) => (p * pSubGivenD[i]) / pSub);
+        const postNo = topProbs.map((p, i) => (p * (1 - pSubGivenD[i])) / pNotSub);
+        const hYes = -postYes.reduce((s, p) => (p > 1e-6 ? s + p * Math.log2(p) : s), 0);
+        const hNo = -postNo.reduce((s, p) => (p > 1e-6 ? s + p * Math.log2(p) : s), 0);
+        const ig = Math.max(0, currentEntropy - (pSub * hYes + pNotSub * hNo));
+
+        if (ig > bestIg) {
+          bestIg = ig;
+          let localMax = -1;
+          topCandidates.forEach((c, i) => {
+            if (pSubGivenD[i] > localMax) {
+              localMax = pSubGivenD[i];
+              bestTargetDisease = c.name;
+            }
+          });
+          bestMaxP = localMax;
+        }
+      }
+
+      if (bestIg <= 0.001) continue;
+
+      const valueKeys = Object.keys(evMeta.values || {});
+      let inputKind = 'multi_choice';
+      let choices = [];
+      let scaleMin;
+      let scaleMax;
+
+      if (evMeta.dataType === 'C' && valueKeys.length === 0) {
+        inputKind = 'ordinal_scale';
+        scaleMin = 0;
+        scaleMax = 10;
+        choices = [
+          { code: `${code}_@_2`, label: 'Mild / Low (2/10)', vCode: '2' },
+          { code: `${code}_@_5`, label: 'Moderate (5/10)', vCode: '5' },
+          { code: `${code}_@_8`, label: 'Severe / High (8/10)', vCode: '8' }
+        ];
+      } else if (evMeta.dataType === 'C') {
+        inputKind = 'categorical';
+        if (valueKeys.includes('V_12') && valueKeys.includes('V_10') && valueKeys.length === 2) {
+          choices = [
+            { code: `${code}_@_V_12`, label: 'Yes', vCode: 'V_12' },
+            { code: `${code}_@_V_10`, label: 'No', vCode: 'V_10' }
+          ];
+        } else {
+          choices = valueKeys
+            .filter((v) => v !== 'V_11' && v !== 'V_123')
+            .sort((a, b) => (subKeyWeights.get(`${code}_@_${b}`) ?? 0) - (subKeyWeights.get(`${code}_@_${a}`) ?? 0))
+            .map((vCode) => ({
+              code: `${code}_@_${vCode}`,
+              label: evMeta.values[vCode] || vCode,
+              vCode
+            }));
+        }
+      } else {
+        inputKind = 'multi_choice';
+        choices = [...subKeyWeights.entries()]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 8)
+          .map(([subKey]) => {
+            const vCode = subKey.slice(code.length + 3);
+            return {
+              code: subKey,
+              label: evMeta.values?.[vCode] || vCode,
+              vCode
+            };
+          });
+      }
+
+      candidateNextQuestions.push({
+        code,
+        dataType: evMeta.dataType,
+        inputKind,
+        ...(scaleMin !== undefined ? { scaleMin, scaleMax } : {}),
+        choices,
+        label: evMeta.label,
+        clinicianLabel: getClinicianLabel(code),
+        question: evMeta.question,
+        informationGainBits: Number(bestIg.toFixed(4)),
+        informationContent: evMeta.informationContent,
+        discriminatesFor: bestTargetDisease,
+        sensitivityInTarget: Number(bestMaxP.toFixed(2))
+      });
+      continue;
+    }
+
     const pYesGivenD = topCandidates.map((c) => {
       const condObj = CONDITION_BY_ID.get(c.id);
       return Math.min(0.95, Math.max(0.03, condObj?.featureProbs?.[code] ?? 0.03));
@@ -842,6 +2299,9 @@ export function scoreAllPathologies(normalized, options = {}) {
 
     candidateNextQuestions.push({
       code,
+      dataType: evMeta.dataType || 'B',
+      inputKind: 'binary',
+      choices: [],
       label: evMeta.label,
       clinicianLabel: getClinicianLabel(code),
       question: evMeta.question,
@@ -873,18 +2333,7 @@ export function analyzePatientEncounter(input = {}) {
   const topWinner = scoring.shortlistTop12[0];
 
   // Determine ESI Triage Acuity Level (1..5)
-  let esiLevel = 4;
-  if (topWinner.ddxSeverity === 1 || (cdrs.hasCriticalRedFlag && topWinner.ddxSeverity <= 2)) {
-    esiLevel = 1;
-  } else if (topWinner.ddxSeverity === 2 || cdrs.hasCriticalRedFlag || cdrs.heartPathway.score >= 4 || cdrs.wellsPe.score >= 4.5) {
-    esiLevel = 2;
-  } else if (topWinner.ddxSeverity === 3 || cdrs.curb65.score >= 2) {
-    esiLevel = 3;
-  } else if (topWinner.ddxSeverity === 4) {
-    esiLevel = 4;
-  } else {
-    esiLevel = 5;
-  }
+  const esiLevel = computeClinicalEsiLevel(topWinner, cdrs);
 
   return {
     patientDemographics: {
@@ -901,6 +2350,11 @@ export function analyzePatientEncounter(input = {}) {
       topInformationContentFindings: normalized.activeSymptoms.slice(0, 8),
       activeAntecedents: normalized.activeAntecedents.slice(0, 6),
       absentFindings: normalized.absentFindings.slice(0, 8)
+    },
+    normalizedFeatures: {
+      featureTokens: normalized.featureTokens,
+      absentCodes: normalized.absentCodes,
+      baseCodes: normalized.baseCodes
     },
     clinicalDecisionRules: {
       ...cdrs,

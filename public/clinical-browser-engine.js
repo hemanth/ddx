@@ -7,7 +7,9 @@ import {
   CLINICAL_ORDER_SETS,
   getClinicianLabel,
   OUT_OF_CATALOG_ID,
-  analyzePatientEncounter
+  analyzePatientEncounter,
+  computeClinicalEsiLevel,
+  resolveClinicalOrderSet
 } from './symptom-matcher.js';
 
 export {
@@ -19,7 +21,9 @@ export {
   CLINICAL_ORDER_SETS,
   getClinicianLabel,
   OUT_OF_CATALOG_ID,
-  analyzePatientEncounter
+  analyzePatientEncounter,
+  computeClinicalEsiLevel,
+  resolveClinicalOrderSet
 };
 
 export function buildBrowserSystemOneInspector(telemetry, metadata = {}) {
@@ -143,7 +147,8 @@ export function classifyInBrowserQmr(patientInput, metadata = {}) {
     4: 'esi_4_less_urgent',
     5: 'esi_5_non_urgent'
   };
-  const esiKey = esiMap[cdrs.estimatedEsiLevel] || 'esi_3_urgent';
+  const esiLevel = computeClinicalEsiLevel(top, cdrs);
+  const esiKey = esiMap[esiLevel] || 'esi_3_urgent';
   const esiProbs = {
     esi_1_resuscitation: 0.03,
     esi_2_emergent: 0.05,
@@ -153,17 +158,14 @@ export function classifyInBrowserQmr(patientInput, metadata = {}) {
   };
   esiProbs[esiKey] = 0.8;
 
-  const workupBySys = {
-    cardiovascular: 'ecg_troponin_cath',
-    respiratory_pulmonary: 'ctpa_chest_imaging',
-    ent_upper_airway: 'airway_laryngoscopy_abg',
-    neurological_psychiatric: 'neuro_emg_lp_head_ct',
-    gastrointestinal_thoracic: 'gi_endoscopy_contrast_ct',
-    infectious_immunologic_hematologic: 'targeted_serology_cbc_outpatient'
-  };
-  let workupKey = workupBySys[top.organSystem] || 'targeted_serology_cbc_outpatient';
-  if (top.id === 'pulmonary_embolism') workupKey = 'ctpa_chest_imaging';
-  if (top.id === 'anaphylaxis') workupKey = 'airway_laryngoscopy_abg';
+  const orderSet = resolveClinicalOrderSet({
+    winner: top,
+    cdrs,
+    esiLevel,
+    telemetry,
+    evidences: telemetry.normalizedFeatures?.featureTokens || []
+  });
+  const workupKey = orderSet.systemOnePathway || 'targeted_serology_cbc_outpatient';
 
   const workupProbs = {
     ecg_troponin_cath: 0.04,
@@ -237,14 +239,16 @@ export function classifyInBrowserQmr(patientInput, metadata = {}) {
     rankedCandidates,
     routing: {
       gate: routingGate,
-      esiLevel: cdrs.estimatedEsiLevel,
+      esiLevel,
       esiChoice: esiKey,
-      workupPathway: workupKey,
+      workupPathway: orderSet.workupPathway,
+      systemOnePathway: orderSet.systemOnePathway,
       primaryConfidence: primaryConf,
       hierarchicalBeamScore: winner.hierarchicalBeamScore,
       differentialEntropyBits: telemetry.activeInquiry.differentialEntropyBits,
       summary: `Evaluated in browser via QMR-DT Bipartite Bayesian Network + Phrank IC (${latencyMs}ms). Winner: ${winner.name} (${winner.icd10}).`
     },
+    orderSet,
     telemetry,
     primitives: {
       choices: {
@@ -268,6 +272,407 @@ export function classifyInBrowserQmr(patientInput, metadata = {}) {
       state: inspector.state,
       questions: inspector.questions,
       rawAnswers
+    }
+  };
+}
+
+let workerInstance = null;
+let workerLoadedModelId = null;
+let pendingLoad = null;
+let requestCounter = 0;
+const pendingRequests = new Map();
+
+function nextRequestId(prefix = 'req') {
+  requestCounter += 1;
+  return `${prefix}-${Date.now()}-${requestCounter}`;
+}
+
+function defaultWorkerUrl() {
+  return new URL('./openjev-worker.js?v=5', import.meta.url).href;
+}
+
+function ensureWorker(workerFactory = null) {
+  if (workerInstance) return workerInstance;
+  if (typeof Worker === 'undefined' && typeof workerFactory !== 'function') {
+    throw new Error('Web Worker API is unavailable in this environment');
+  }
+  workerInstance =
+    typeof workerFactory === 'function'
+      ? workerFactory()
+      : new Worker(defaultWorkerUrl(), { type: 'module' });
+
+  workerInstance.addEventListener('message', ({ data }) => {
+    if (!data || typeof data !== 'object') return;
+    if (data.type === 'loading' || data.type === 'progress' || data.type === 'loaded') {
+      pendingLoad?.onProgress?.(data);
+      return;
+    }
+    if (data.type === 'ready') {
+      workerLoadedModelId = data.modelId || pendingLoad?.modelId || workerLoadedModelId;
+      const active = pendingLoad;
+      pendingLoad = null;
+      active?.resolve(data);
+      return;
+    }
+    if (data.type === 'extract_result' || data.type === 'evaluated' || data.type === 'result') {
+      const reqId = data.requestId;
+      if (reqId && pendingRequests.has(reqId)) {
+        const entry = pendingRequests.get(reqId);
+        pendingRequests.delete(reqId);
+        entry.resolve(data);
+      }
+      return;
+    }
+    if (data.type === 'error') {
+      const err = new Error(data.message || 'OpenJev worker error');
+      const reqId = data.requestId;
+      if (reqId && pendingRequests.has(reqId)) {
+        const entry = pendingRequests.get(reqId);
+        pendingRequests.delete(reqId);
+        entry.reject(err);
+      } else if (pendingLoad) {
+        const active = pendingLoad;
+        pendingLoad = null;
+        active.reject(err);
+      }
+    }
+  });
+
+  workerInstance.addEventListener('error', (event) => {
+    const err = new Error(event?.message || 'OpenJev worker runtime error');
+    if (pendingLoad) {
+      const active = pendingLoad;
+      pendingLoad = null;
+      active.reject(err);
+    }
+    for (const [reqId, entry] of pendingRequests.entries()) {
+      pendingRequests.delete(reqId);
+      entry.reject(err);
+    }
+  });
+
+  return workerInstance;
+}
+
+export function getLoadedOpenJevModelId() {
+  return workerLoadedModelId;
+}
+
+export function resetOpenJevWorker() {
+  if (workerInstance && typeof workerInstance.terminate === 'function') {
+    workerInstance.terminate();
+  }
+  workerInstance = null;
+  workerLoadedModelId = null;
+  const supersededErr = new Error('OpenJev worker superseded');
+  supersededErr.superseded = true;
+  if (pendingLoad) {
+    const active = pendingLoad;
+    pendingLoad = null;
+    active.reject?.(supersededErr);
+  }
+  for (const [reqId, entry] of pendingRequests.entries()) {
+    pendingRequests.delete(reqId);
+    entry.reject?.(supersededErr);
+  }
+}
+
+export const DEFAULT_OPENJEV_MODEL_ID = 'minicpm5-2b';
+
+export async function loadOpenJevModel(modelId = DEFAULT_OPENJEV_MODEL_ID, onProgress = null, options = {}) {
+  const worker = ensureWorker(options.workerFactory);
+  while (pendingLoad) {
+    if (pendingLoad.modelId === modelId) {
+      return pendingLoad.promise;
+    }
+    await pendingLoad.promise.catch(() => {});
+  }
+  if (workerLoadedModelId === modelId) {
+    return { modelId, cached: true, warmupMs: 0 };
+  }
+  let resolveFn;
+  let rejectFn;
+  const promise = new Promise((resolve, reject) => {
+    resolveFn = resolve;
+    rejectFn = reject;
+  });
+  pendingLoad = {
+    modelId,
+    onProgress,
+    resolve: resolveFn,
+    reject: rejectFn,
+    promise
+  };
+  worker.postMessage({ type: 'load', modelId });
+  return promise;
+}
+
+export async function extractClinicalFindingsInBrowser({
+  narrative = '',
+  age = 45,
+  sex = 'F',
+  modelId = null,
+  onProgress = null,
+  workerFactory = null
+} = {}) {
+  const cleanNarrative = String(narrative || '').trim();
+  if (!cleanNarrative) {
+    return {
+      modelId: workerLoadedModelId || modelId || null,
+      present: [],
+      absent: [],
+      antecedents: [],
+      presentCodes: [],
+      absentCodes: [],
+      extractionMethod: 'openjev_system_one',
+      latencyMs: 0
+    };
+  }
+
+  const targetModelId = modelId || workerLoadedModelId || DEFAULT_OPENJEV_MODEL_ID;
+  await loadOpenJevModel(targetModelId, onProgress, { workerFactory });
+
+  const worker = ensureWorker(workerFactory);
+  const requestId = nextRequestId('extract');
+  const res = await new Promise((resolve, reject) => {
+    pendingRequests.set(requestId, { resolve, reject });
+    worker.postMessage({
+      type: 'extract_findings',
+      requestId,
+      narrative: cleanNarrative,
+      age,
+      sex
+    });
+  });
+
+  const present = Array.isArray(res.present) ? res.present : [];
+  const absent = Array.isArray(res.absent) ? res.absent : [];
+  const antecedents = Array.isArray(res.antecedents) ? res.antecedents : [];
+  return {
+    modelId: res.modelId || targetModelId,
+    present,
+    absent,
+    antecedents,
+    presentCodes: [...present, ...antecedents].map((item) => item.code).filter(Boolean),
+    absentCodes: absent.map((item) => item.code).filter(Boolean),
+    extractionMethod: res.extractionMethod || 'openjev_system_one',
+    latencyMs: res.latencyMs ?? 0
+  };
+}
+
+export async function evaluateClinicalStateInBrowser({
+  state,
+  candidates = [],
+  organSystems = ORGAN_SYSTEM_FAMILIES,
+  questions = null,
+  modelId = null,
+  onProgress = null,
+  workerFactory = null
+} = {}) {
+  const targetModelId = modelId || workerLoadedModelId || DEFAULT_OPENJEV_MODEL_ID;
+  await loadOpenJevModel(targetModelId, onProgress, { workerFactory });
+
+  const worker = ensureWorker(workerFactory);
+  const requestId = nextRequestId('eval');
+  return new Promise((resolve, reject) => {
+    pendingRequests.set(requestId, { resolve, reject });
+    worker.postMessage({
+      type: 'evaluate',
+      requestId,
+      payload: {
+        state,
+        candidates,
+        organSystems,
+        questions
+      }
+    });
+  });
+}
+
+export function mergeOpenJevEvaluation(classification, evalRes) {
+  if (!classification || !evalRes) return classification;
+
+  const primDiag = evalRes.primary_diagnosis || evalRes.choices?.primary_diagnosis;
+  const orgSys = evalRes.organ_system || evalRes.choices?.organ_system;
+  const esiTier = evalRes.esi_triage_tier || evalRes.choices?.esi_triage_tier;
+  const workup = evalRes.diagnostic_workup_pathway || evalRes.choices?.diagnostic_workup_pathway;
+  const acuityScore = evalRes.acuity_severity_score || evalRes.scores?.acuity_severity_score;
+  const specScore = evalRes.evidence_specificity_score || evalRes.scores?.evidence_specificity_score;
+  const redFlagNoul =
+    evalRes.red_flag_emergency_present ||
+    evalRes.noul?.red_flag_emergency_present ||
+    (Number.isFinite(evalRes.red_flag_noul) ? { type: 'noul', noul: Number(evalRes.red_flag_noul.toFixed(3)) } : null);
+  const cpNoul = evalRes.cardiopulmonary_instability_risk || evalRes.noul?.cardiopulmonary_instability_risk;
+  const infNoul = evalRes.infectious_transmissible_etiology || evalRes.noul?.infectious_transmissible_etiology;
+  const pathoNoul = evalRes.pathognomonic_cluster_verified || evalRes.noul?.pathognomonic_cluster_verified;
+
+  const nextChoices = {
+    ...(classification.primitives?.choices || {}),
+    ...(primDiag ? { primary_diagnosis: primDiag } : {}),
+    ...(orgSys ? { organ_system: orgSys } : {}),
+    ...(esiTier ? { esi_triage_tier: esiTier } : {}),
+    ...(workup ? { diagnostic_workup_pathway: workup } : {})
+  };
+  const nextScores = {
+    ...(classification.primitives?.scores || {}),
+    ...(acuityScore ? { acuity_severity_score: acuityScore } : {}),
+    ...(specScore ? { evidence_specificity_score: specScore } : {})
+  };
+  const nextNouls = {
+    ...(classification.primitives?.nouls || {}),
+    ...(redFlagNoul ? { red_flag_emergency_present: redFlagNoul } : {}),
+    ...(cpNoul ? { cardiopulmonary_instability_risk: cpNoul } : {}),
+    ...(infNoul ? { infectious_transmissible_etiology: infNoul } : {}),
+    ...(pathoNoul ? { pathognomonic_cluster_verified: pathoNoul } : {})
+  };
+
+  const rankedCandidates = (classification.rankedCandidates || [])
+    .map((c) => {
+      const pJev = Number(primDiag?.probabilities?.[c.id] ?? c.bayesianPosterior);
+      const fused = Number((0.55 * pJev + 0.45 * c.bayesianPosterior).toFixed(4));
+      const pSys = Number(orgSys?.probabilities?.[c.organSystem] ?? c.organSystemProbability);
+      const beam = Number(Math.sqrt(Math.max(0, fused * pSys)).toFixed(4));
+      return {
+        ...c,
+        jevProbability: pJev,
+        probability: fused,
+        organSystemProbability: pSys,
+        hierarchicalBeamScore: beam
+      };
+    })
+    .sort((a, b) => b.probability - a.probability || b.logQmr - a.logQmr);
+
+  const winner = rankedCandidates[0] || classification.winner;
+  const runnerUp = rankedCandidates[1] || winner;
+  const cdrs = classification.telemetry?.clinicalDecisionRules;
+  const primaryConfidence = Number((primDiag?.confidence ?? classification.routing?.primaryConfidence ?? 0.85).toFixed(3));
+  const esiMap = {
+    1: 'esi_1_resuscitation',
+    2: 'esi_2_emergent',
+    3: 'esi_3_urgent',
+    4: 'esi_4_less_urgent',
+    5: 'esi_5_non_urgent'
+  };
+  const esiLevel = computeClinicalEsiLevel(winner, cdrs);
+  const esiChoice = esiMap[esiLevel] || esiTier?.choice || classification.routing?.esiChoice;
+  const orderSet = resolveClinicalOrderSet({
+    winner,
+    cdrs,
+    esiLevel,
+    telemetry: classification.telemetry,
+    evidences: classification.telemetry?.normalizedFeatures?.featureTokens || []
+  });
+
+  let routingGate = 'AUTO_VERIFIED_DIFFERENTIAL';
+  if (winner?.ddxSeverity <= 2 || cdrs?.hasCriticalRedFlag || (nextNouls.red_flag_emergency_present?.noul ?? 0) >= 0.7) {
+    routingGate = 'RED_FLAG_EMERGENCY_ESCALATION';
+  } else if (primaryConfidence < 0.65 || (classification.telemetry?.activeInquiry?.differentialEntropyBits ?? 0) > 1.85) {
+    routingGate = 'ACTIVE_INQUIRY_REQUIRED';
+  }
+
+  return {
+    ...classification,
+    engine: {
+      provider: 'OpenJev In-Browser (openjev.com)',
+      model: evalRes.model || classification.engine?.model,
+      liveApi: true,
+      keySource: 'openjev-browser-wllama',
+      latencyMs: evalRes.latencyMs ?? classification.engine?.latencyMs ?? 0,
+      usage: {
+        input_tokens: evalRes.inputTokens ?? 0,
+        output_tokens: evalRes.readouts ?? 10
+      }
+    },
+    winner,
+    runnerUp,
+    rankedCandidates,
+    routing: {
+      ...classification.routing,
+      gate: routingGate,
+      esiLevel,
+      esiChoice,
+      workupPathway: orderSet.workupPathway,
+      systemOnePathway: orderSet.systemOnePathway,
+      primaryConfidence,
+      hierarchicalBeamScore: winner?.hierarchicalBeamScore ?? classification.routing?.hierarchicalBeamScore,
+      summary: `Evaluated locally in browser via OpenJev (${evalRes.model}) using ${evalRes.readouts ?? 10} direct 1-token option logit readouts (${evalRes.latencyMs}ms). Leading diagnosis: ${winner?.name} (${winner?.icd10}).`
+    },
+    orderSet,
+    primitives: {
+      choices: nextChoices,
+      scores: nextScores,
+      nouls: nextNouls
+    },
+    systemOneInspector: {
+      ...(classification.systemOneInspector || {}),
+      rawAnswers: {
+        ...(classification.systemOneInspector?.rawAnswers || {}),
+        ...nextChoices,
+        ...nextScores,
+        ...nextNouls
+      }
+    }
+  };
+}
+
+export async function classifyEncounterWithOpenJev({
+  narrative = '',
+  evidences = [],
+  absentEvidences = [],
+  extractedFindings = null,
+  age = 45,
+  sex = 'F',
+  caseId = 'live-encounter',
+  modelId = DEFAULT_OPENJEV_MODEL_ID,
+  onProgress = null,
+  workerFactory = null
+} = {}) {
+  const cleanNarrative = String(narrative || '').trim();
+  const resolvedFindings =
+    extractedFindings ||
+    (cleanNarrative
+      ? await extractClinicalFindingsInBrowser({
+          narrative: cleanNarrative,
+          age,
+          sex,
+          modelId,
+          onProgress,
+          workerFactory
+        })
+      : null);
+
+  const qmrBase = classifyInBrowserQmr(
+    {
+      evidences,
+      absentEvidences,
+      extractedFindings: resolvedFindings,
+      narrative: cleanNarrative,
+      age,
+      sex
+    },
+    { caseId, narrative: cleanNarrative }
+  );
+
+  const evalRes = await evaluateClinicalStateInBrowser({
+    state: qmrBase.systemOneInspector.state,
+    candidates: qmrBase.rankedCandidates,
+    organSystems: ORGAN_SYSTEM_FAMILIES,
+    questions: qmrBase.systemOneInspector.questions,
+    modelId,
+    onProgress,
+    workerFactory
+  });
+
+  const merged = mergeOpenJevEvaluation(qmrBase, evalRes);
+  return {
+    ...merged,
+    extractedFindings: resolvedFindings,
+    extraction: {
+      method: resolvedFindings?.extractionMethod || (cleanNarrative ? 'openjev_system_one' : 'structured_only'),
+      modelId: resolvedFindings?.modelId || evalRes.modelId || modelId,
+      latencyMs: resolvedFindings?.latencyMs ?? 0,
+      presentCount: (resolvedFindings?.present?.length || 0) + (resolvedFindings?.antecedents?.length || 0),
+      absentCount: resolvedFindings?.absent?.length || 0
     }
   };
 }

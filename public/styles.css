@@ -175,6 +175,8 @@ body {
 
 .engine-mode-pills {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   background: var(--card-well);
   border: 1px solid var(--card-border);
   border-radius: 8px;
@@ -203,6 +205,9 @@ body {
 .decision-links-wrap {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  max-width: 100%;
+  min-width: 0;
   gap: 10px;
 }
 
@@ -214,6 +219,15 @@ body {
   padding: 8px 12px;
   font-family: var(--font-mono);
   font-size: 0.84rem;
+  max-width: 100%;
+  min-width: 0;
+  outline: none;
+}
+
+.studio-select:focus,
+.studio-input:focus {
+  outline: none;
+  border-color: rgba(255, 255, 255, 0.28);
 }
 
 .openjev-link-badge {
@@ -650,6 +664,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 22px;
+  min-width: 0;
 }
 
 .ingest-dropzone {
@@ -860,6 +875,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 22px;
+  min-width: 0;
 }
 
 /* Scroll-Triggered Card & Child Cascade Animations */
@@ -956,6 +972,7 @@ details.reveal-card.is-visible {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
   padding-bottom: 14px;
   border-bottom: 1px solid var(--card-border);
@@ -1454,7 +1471,7 @@ audio {
 
 .catalog-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
   gap: 14px;
 }
 
@@ -1754,14 +1771,31 @@ audio {
 /* Clinical Decision Rules Grid */
 .cdr-grid {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
   margin-bottom: 18px;
 }
 
 @media (max-width: 820px) {
   .cdr-grid {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .cdr-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .decision-links-wrap .studio-select {
+    width: 100%;
+    flex: 1 1 100%;
+  }
+  .evidence-picker-controls {
+    max-width: 100%;
+  }
+  .winner-raga-name {
+    font-size: clamp(2.2rem, 8vw, 3.2rem);
+    word-break: break-word;
   }
 }
 
@@ -1773,6 +1807,7 @@ audio {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .cdr-card.alert {
@@ -1805,7 +1840,7 @@ audio {
 
 .voi-questions-list {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
   gap: 10px;
 }
 
@@ -1930,7 +1965,7 @@ audio {
 
 .ros-quick-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr));
   gap: 8px;
   background: var(--card-well);
   border: 1px solid var(--card-border);
@@ -2036,6 +2071,7 @@ audio {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
 }
 
 .chart-bucket-header {
@@ -2181,7 +2217,7 @@ audio {
 .orders-checklist {
   list-style: none;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
   gap: 8px;
 }
 
@@ -2192,6 +2228,84 @@ audio {
   font-size: 0.84rem;
   color: var(--card-text);
   line-height: 1.4;
+}
+
+.order-check-label {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+  width: 100%;
+}
+
+.order-checkbox {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1px solid var(--card-border-strong);
+  background: rgba(255, 255, 255, 0.04);
+  margin-top: 2px;
+  flex-shrink: 0;
+  cursor: pointer;
+  position: relative;
+}
+
+.order-checkbox:checked {
+  background: #f4f4f6;
+  border-color: #f4f4f6;
+}
+
+.order-checkbox:checked::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  top: 1px;
+  width: 4px;
+  height: 8px;
+  border: solid #111111;
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+.order-cat-tag {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--card-border);
+  color: var(--card-muted);
+  margin-right: 5px;
+}
+
+.order-cat-tag.urgent {
+  background: rgba(240, 80, 50, 0.16);
+  border-color: rgba(240, 80, 50, 0.48);
+  color: #ffd7ce;
+}
+
+.orders-secondary-block {
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  padding-top: 8px;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--card-muted);
+  line-height: 1.45;
+}
+
+.chip-source-badge {
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  color: var(--card-dim);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 4px;
+  padding: 1px 5px;
+  white-space: nowrap;
 }
 
 .order-check-box {
@@ -2247,6 +2361,69 @@ audio {
   flex-direction: column;
   gap: 8px;
   justify-content: space-between;
+  min-width: 0;
+}
+
+.voi-q-value-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.voi-value-pill {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 500;
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--card-border-strong);
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--card-text);
+  cursor: pointer;
+}
+
+.voi-value-pill:hover {
+  background: #f4f4f6;
+  color: #111111;
+  border-color: #f4f4f6;
+}
+
+.voi-q-select-row,
+.voi-q-range-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.voi-q-select-row .studio-select {
+  flex: 1 1 140px;
+  padding: 6px 8px;
+  font-size: 0.76rem;
+}
+
+.voi-q-range-row input[type="range"] {
+  flex: 1 1 120px;
+  accent-color: #f4f4f6;
+}
+
+.voi-range-val {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--card-text);
+  min-width: 36px;
+}
+
+.voi-apply-btn {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid #f4f4f6;
+  background: #f4f4f6;
+  color: #111111;
+  cursor: pointer;
 }
 
 .voi-q-prompt {
@@ -2300,6 +2477,7 @@ audio {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
