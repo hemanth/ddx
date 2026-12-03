@@ -70,7 +70,7 @@ export const DOCTOR_ROS_GROUPS = [
       { code: 'E_210', shortLabel: 'Hematemesis (vomiting blood)' },
       { code: 'E_211', shortLabel: 'Forceful / recurrent vomiting' },
       { code: 'E_148', shortLabel: 'Nausea' },
-      { code: 'E_173', shortLabel: 'Heartburn / acid regurgitation' },
+      { code: 'E_173', shortLabel: 'Heartburn / acidity / acid reflux' },
       { code: 'E_215', shortLabel: 'Pain worse postprandially' },
       { code: 'E_140', shortLabel: 'Melena (black tarry stools)' },
       { code: 'E_51', shortLabel: 'Acute diarrhea' },
@@ -1471,7 +1471,7 @@ export const CLINICIAN_SHORT_LABELS = {
   E_169: 'Nasal / palatal pruritus',
   E_127: 'Ipsilateral lacrimation / tearing',
   E_74: 'Conjunctival injection / red eye',
-  E_173: 'Heartburn / acid regurgitation',
+  E_173: 'Heartburn / acidity / acid reflux',
   E_215: 'Postprandial worsening',
   E_210: 'Hematemesis (vomiting blood)',
   E_211: 'Forceful recurrent vomiting',
@@ -1561,7 +1561,7 @@ function parseNormalizedEvidenceItem(item, defaultSource = 'chart') {
   return null;
 }
 
-const PAIN_CHILD_BASES = new Set(['E_54', 'E_55', 'E_57']);
+const PAIN_CHILD_BASES = new Set(['E_54', 'E_55', 'E_56', 'E_57', 'E_58', 'E_59']);
 const RASH_CHILD_BASES = new Set(['E_130', 'E_131', 'E_132', 'E_133', 'E_134', 'E_135', 'E_136']);
 const EDEMA_CHILD_BASES = new Set(['E_152']);
 
@@ -1705,6 +1705,13 @@ export function normalizePatientFeatures({
       const base = parsed.raw.split('_@_')[0];
       if (!base || !EVIDENCES_CATALOG[base]) continue;
       if (absentBaseSet.has(base)) continue;
+      if (
+        (PAIN_CHILD_BASES.has(base) && absentBaseSet.has('E_53') && !explicitPresentSet.has('E_53')) ||
+        (RASH_CHILD_BASES.has(base) && absentBaseSet.has('E_129') && !explicitPresentSet.has('E_129')) ||
+        (EDEMA_CHILD_BASES.has(base) && absentBaseSet.has('E_151') && !explicitPresentSet.has('E_151'))
+      ) {
+        continue;
+      }
       if (parsed.raw === 'E_204_@_V_10') {
         if (!explicitPresentSet.has('E_204')) {
           clearBaseTokens('E_204');
@@ -2035,14 +2042,41 @@ export function scoreAllPathologies(normalized, options = {}) {
     logNb += Math.log(cond.ageDistribution?.[ageBucket] ?? 0.2);
     logNb += Math.log(cond.sexDistribution?.[sex] ?? 0.5);
 
+    // Dampen stacked multi-value sub-tokens from the same base evidence (e.g., 4 spine E_55 sites)
+    const subTokenCounts = new Map();
+    for (const tok of seenTokens) {
+      if (tok.includes('_@_')) {
+        const base = tok.split('_@_')[0];
+        subTokenCounts.set(base, (subTokenCounts.get(base) || 0) + 1);
+      }
+    }
+
     const floorProb = 0.00035;
     for (const tok of seenTokens) {
       const pFd = cond.featureProbs[tok] ?? floorProb;
-      logNb += Math.log(pFd);
+      const weight = tok.includes('_@_')
+        ? 1 / Math.sqrt(subTokenCounts.get(tok.split('_@_')[0]) || 1)
+        : 1;
+      logNb += weight * Math.log(pFd);
     }
 
     // 4. QMR-DT Full Score (Adds Impossible-Evidence Leakage Penalty + Explicit Pertinent Negative LR- + Absent-Core Penalty)
     let logQmr = logNb;
+
+    // Realistic epidemiological prior guard on sparse inputs without endemic travel / core syndrome
+    if (seenBases.size <= 6 && !seenBases.has('E_204')) {
+      if (cond.id === 'chagas') logQmr -= 3.2;
+      if (cond.id === 'ebola') logQmr -= 2.4;
+    }
+    if (
+      cond.id === 'hiv_initial_infection' &&
+      seenBases.size <= 4 &&
+      !seenBases.has('E_91') &&
+      !seenBases.has('E_129') &&
+      !seenBases.has('E_148')
+    ) {
+      logQmr -= 2.2;
+    }
     let impossibleCount = 0;
     for (const b of seenBases) {
       if (!allowedBases.has(b)) {
@@ -2107,8 +2141,8 @@ export function scoreAllPathologies(normalized, options = {}) {
     });
   }
 
-  // Calibrated Softmax over QMR-DT Log-Odds (with temperature scaling tau = 2.4 for well-calibrated differential)
-  const tau = 2.4;
+  // Calibrated Softmax over QMR-DT Log-Odds (softer temperature on sparse 1-3 finding inputs to prevent false overconfidence)
+  const tau = seenBases.size <= 2 ? 4.2 : seenBases.size === 3 ? 3.2 : 2.4;
   const maxLogQmr = Math.max(...rawRows.map((r) => r.logQmr));
   const exps = rawRows.map((r) => Math.exp((r.logQmr - maxLogQmr) / tau));
   const sumExp = exps.reduce((a, b) => a + b, 0) || 1;
