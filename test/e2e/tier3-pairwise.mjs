@@ -186,10 +186,17 @@ export function buildTier3Tests() {
         const ui1 = await readWinnerAndTriage(page);
         assert.equal(ui1.esiLevel, 1);
 
-        // Switch engine select and verify status updates without runtime error
+        // Switch engine select and verify label/mode state updates cleanly, toggle Cloud -> OpenJev -> warm model
         const altModel = ctx.modelId === 'qwen3-0.6b' ? 'minicpm5-2b' : 'qwen3-0.6b';
         await selectOpenJevModel(page, altModel);
-        // Re-select configured test model so persistent session remains warm
+        const altLabel = await page.locator('#load-openjev-label').textContent();
+        assert.match(altLabel || '', new RegExp(altModel, 'i'), `Expected load label for ${altModel}, got ${altLabel}`);
+
+        await page.click('#btn-toggle-engine');
+        await page.click('#btn-mode-cloud');
+        await page.click('#btn-mode-openjev');
+        await page.click('#btn-close-engine');
+
         await selectOpenJevModel(page, ctx.modelId);
         await selectPreset(page, 'ddx-01-anaphylaxis', { waitForEval: true });
         const ui2 = await readWinnerAndTriage(page);
@@ -232,6 +239,7 @@ export function buildTier3Tests() {
         const qs = await readVoiQuestions(page);
         assert.ok(qs.length >= 1, 'Expected VOI follow-up questions');
         const q0 = qs[0];
+        const q0Label = q0.title.split('(')[0].trim();
         if (q0.valueButtons.length > 0) {
           await answerVoiQuestion(page, 0, q0.valueButtons[0].value);
         } else if (q0.hasSelect && q0.selectOptions.length > 1) {
@@ -243,8 +251,14 @@ export function buildTier3Tests() {
 
         const chart = await readChartBuckets(page);
         const mdm = await openMdmNote(page);
-        assert.ok(chart.posCount >= 2);
+        assert.ok(chart.posCount >= 3, `Expected posCount >= 3 after answering ${q0.code}, got ${chart.posCount}`);
         assert.match(mdm, /1\. SUBJECTIVE \/ HPI SUMMARY:/);
+        if (q0Label) {
+          assert.ok(
+            mdm.toLowerCase().includes(q0Label.toLowerCase()),
+            `Expected MDM Section 1 to include answered VOI label "${q0Label}"`
+          );
+        }
         await assertNoRuntimeErrors();
       }
     },

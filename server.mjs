@@ -64,7 +64,9 @@ function readRawBody(req, maxBytes = 4 * 1024 * 1024) {
     req.on('data', (chunk) => {
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error('Payload exceeds 4 MB limit'));
+        const err = new Error('Payload exceeds 4 MB limit');
+        err.statusCode = 413;
+        reject(err);
         req.destroy();
         return;
       }
@@ -75,10 +77,35 @@ function readRawBody(req, maxBytes = 4 * 1024 * 1024) {
   });
 }
 
+function validateClassifyBody(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return 'Request body must be a JSON object';
+  }
+  for (const field of ['evidences', 'presentCodes', 'absentEvidences', 'absentCodes']) {
+    if (parsed[field] !== undefined && !Array.isArray(parsed[field])) {
+      return `Field "${field}" must be an array`;
+    }
+  }
+  if (parsed.extractedFindings !== undefined && parsed.extractedFindings !== null) {
+    const ef = parsed.extractedFindings;
+    if (typeof ef !== 'object') {
+      return 'Field "extractedFindings" must be an object or array';
+    }
+    if (!Array.isArray(ef)) {
+      for (const sub of ['present', 'absent', 'antecedents']) {
+        if (ef[sub] !== undefined && !Array.isArray(ef[sub])) {
+          return `Field "extractedFindings.${sub}" must be an array`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export function createAppServer() {
   return http.createServer(async (req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Accept, X-TypeSafe-Key, X-Engine-Mode');
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     res.setHeader('Cross-Origin-Embedder-Policy', 'credentialless');
@@ -124,9 +151,13 @@ export function createAppServer() {
       return;
     }
 
-    if (url.pathname === '/api/catalog' && req.method === 'GET') {
+    if (url.pathname === '/api/catalog' && (req.method === 'GET' || req.method === 'HEAD')) {
       const hasApiKey = Boolean(process.env.TYPESAFE_API_KEY || fs.existsSync(path.join(__dirname, '.env')));
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
       res.end(
         JSON.stringify({
           engine: {
@@ -150,7 +181,25 @@ export function createAppServer() {
     if (url.pathname === '/api/classify' && req.method === 'POST') {
       try {
         const rawBody = await readRawBody(req);
-        const parsed = JSON.parse(rawBody.toString('utf8') || '{}');
+        const bodyText = rawBody.toString('utf8');
+        let parsed;
+        if (!bodyText || !bodyText.trim()) {
+          parsed = {};
+        } else {
+          try {
+            parsed = JSON.parse(bodyText);
+          } catch {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: 'Invalid JSON request body' }));
+            return;
+          }
+        }
+        const validationErr = validateClassifyBody(parsed);
+        if (validationErr) {
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: validationErr }));
+          return;
+        }
         const apiKey = String(parsed.apiKey || req.headers['x-typesafe-key'] || '').trim();
         const qmrOnly = Boolean(parsed.qmrOnly || req.headers['x-engine-mode'] === 'qmr-only');
 
@@ -176,7 +225,8 @@ export function createAppServer() {
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify(result));
       } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+        const status = err?.statusCode === 413 ? 413 : 500;
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: err.message || 'Clinical classification failed' }));
       }
       return;
@@ -196,6 +246,10 @@ export function createAppServer() {
     const ext = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || 'application/octet-stream';
     res.writeHead(200, { 'Content-Type': contentType });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
     fs.createReadStream(filePath).pipe(res);
   });
 }

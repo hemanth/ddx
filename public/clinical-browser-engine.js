@@ -75,6 +75,7 @@ export function buildBrowserSystemOneInspector(telemetry, metadata = {}) {
       name: c.name,
       icd10: c.icd10,
       organ_system: c.organSystem,
+      ddx_severity_tier: c.ddxSeverity,
       qmr_dt_posterior: c.bayesianPosterior,
       phrank_ic_score: c.phrankIcScore,
       matched_findings: c.matchedSignature.map((s) => s.label),
@@ -219,7 +220,12 @@ export function classifyInBrowserQmr(patientInput, metadata = {}) {
   const inspector = buildBrowserSystemOneInspector(telemetry, metadata);
 
   let routingGate = 'AUTO_VERIFIED_DIFFERENTIAL';
-  if (winner.ddxSeverity <= 2 || rawAnswers.red_flag_emergency_present.noul >= 0.7) {
+  if (
+    esiLevel <= 2 ||
+    winner.ddxSeverity <= 2 ||
+    cdrs?.hasCriticalRedFlag ||
+    (rawAnswers.red_flag_emergency_present.noul >= 0.7 && esiLevel <= 3)
+  ) {
     routingGate = 'RED_FLAG_EMERGENCY_ESCALATION';
   } else if (primaryConf < 0.65 || telemetry.activeInquiry.differentialEntropyBits > 1.85) {
     routingGate = 'ACTIVE_INQUIRY_REQUIRED';
@@ -380,6 +386,9 @@ export function resetOpenJevWorker() {
 export const DEFAULT_OPENJEV_MODEL_ID = 'minicpm5-2b';
 
 export async function loadOpenJevModel(modelId = DEFAULT_OPENJEV_MODEL_ID, onProgress = null, options = {}) {
+  if (options?.supersede && pendingLoad && pendingLoad.modelId !== modelId) {
+    resetOpenJevWorker();
+  }
   const worker = ensureWorker(options.workerFactory);
   while (pendingLoad) {
     if (pendingLoad.modelId === modelId) {
@@ -563,8 +572,36 @@ export function mergeOpenJevEvaluation(classification, evalRes) {
     evidences: classification.telemetry?.normalizedFeatures?.featureTokens || []
   });
 
+  const syncedChoices = {
+    ...nextChoices,
+    esi_triage_tier: nextChoices.esi_triage_tier
+      ? {
+          ...nextChoices.esi_triage_tier,
+          ...(nextChoices.esi_triage_tier.choice && nextChoices.esi_triage_tier.choice !== esiChoice
+            ? { rawModelChoice: nextChoices.esi_triage_tier.choice }
+            : {}),
+          choice: esiChoice
+        }
+      : { type: 'choice', choice: esiChoice, confidence: 0.86 },
+    diagnostic_workup_pathway: nextChoices.diagnostic_workup_pathway
+      ? {
+          ...nextChoices.diagnostic_workup_pathway,
+          ...(nextChoices.diagnostic_workup_pathway.choice &&
+          nextChoices.diagnostic_workup_pathway.choice !== orderSet.systemOnePathway
+            ? { rawModelChoice: nextChoices.diagnostic_workup_pathway.choice }
+            : {}),
+          choice: orderSet.systemOnePathway
+        }
+      : { type: 'choice', choice: orderSet.systemOnePathway, confidence: 0.84 }
+  };
+
   let routingGate = 'AUTO_VERIFIED_DIFFERENTIAL';
-  if (winner?.ddxSeverity <= 2 || cdrs?.hasCriticalRedFlag || (nextNouls.red_flag_emergency_present?.noul ?? 0) >= 0.7) {
+  if (
+    esiLevel <= 2 ||
+    winner?.ddxSeverity <= 2 ||
+    cdrs?.hasCriticalRedFlag ||
+    ((nextNouls.red_flag_emergency_present?.noul ?? 0) >= 0.7 && esiLevel <= 3)
+  ) {
     routingGate = 'RED_FLAG_EMERGENCY_ESCALATION';
   } else if (primaryConfidence < 0.65 || (classification.telemetry?.activeInquiry?.differentialEntropyBits ?? 0) > 1.85) {
     routingGate = 'ACTIVE_INQUIRY_REQUIRED';
@@ -599,7 +636,7 @@ export function mergeOpenJevEvaluation(classification, evalRes) {
     },
     orderSet,
     primitives: {
-      choices: nextChoices,
+      choices: syncedChoices,
       scores: nextScores,
       nouls: nextNouls
     },
@@ -607,7 +644,7 @@ export function mergeOpenJevEvaluation(classification, evalRes) {
       ...(classification.systemOneInspector || {}),
       rawAnswers: {
         ...(classification.systemOneInspector?.rawAnswers || {}),
-        ...nextChoices,
+        ...syncedChoices,
         ...nextScores,
         ...nextNouls
       }

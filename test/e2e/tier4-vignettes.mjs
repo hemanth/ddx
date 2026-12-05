@@ -6,6 +6,9 @@ import {
   readWinnerAndTriage,
   readDifferentials,
   readCdrCards,
+  readVoiQuestions,
+  answerVoiQuestion,
+  waitForRevealCards,
   openMdmNote,
   assertSystemOneExtractionEvents
 } from './browser-harness.mjs';
@@ -75,6 +78,17 @@ export function buildTier4Tests() {
         assert.ok(ui.esiLevel >= 4, `Expected ESI 4-5 for benign URTI, got ESI ${ui.esiLevel}`);
         assert.equal(ui.hasRedFlags, false, 'Benign URTI should have 0 active red flags');
         assert.doesNotMatch(ui.ordersText + mdm, /IM Epinephrine|Epinephrine|laryngoscopy|\bABG\b/i);
+
+        const qs = await readVoiQuestions(page);
+        if (qs.length > 0 && qs[0].hasNo) {
+          await answerVoiQuestion(page, 0, 'no');
+          await waitForRevealCards(page);
+          const afterChart = await readChartBuckets(page);
+          assert.ok(afterChart.negCount > chart.negCount, 'Answering follow-up No should chart pertinent negative');
+          const uiAfter = await readWinnerAndTriage(page);
+          assert.ok(uiAfter.esiLevel >= 4, `Expected ESI >= 4 after benign follow-up, got ${uiAfter.esiLevel}`);
+          assert.doesNotMatch(uiAfter.ordersText, /IM Epinephrine|Epinephrine|laryngoscopy|\bABG\b/i);
+        }
         await assertNoRuntimeErrors();
       }
     },
@@ -126,6 +140,21 @@ export function buildTier4Tests() {
         const ui = await readWinnerAndTriage(page);
         assert.ok(ui.esiLevel <= 3);
         assert.match(ui.ordersText, /SABA|bronchodilator|steroid|corticosteroid|ipratropium|albuterol|PEF/i);
+
+        const qs = await readVoiQuestions(page);
+        assert.ok(qs.length >= 1, 'Expected interactive VOI follow-up questions on Asthma/COPD presentation');
+        const targetIdx = qs.findIndex((q) => !/asthma|copd/i.test(q.discriminatesFor || ''));
+        if (targetIdx >= 0 && qs[targetIdx].hasNo) {
+          await answerVoiQuestion(page, targetIdx, 'no');
+          await waitForRevealCards(page);
+          const afterChart = await readChartBuckets(page);
+          assert.ok(afterChart.negCount >= 1, 'Expected VOI follow-up denial charted');
+        } else if (qs[0].hasYes) {
+          await answerVoiQuestion(page, 0, 'yes');
+          await waitForRevealCards(page);
+        }
+        const diffsAfter = await readDifferentials(page);
+        assert.match(diffsAfter.slice(0, 2).map((d) => d.name).join(' | '), /asthma|copd|bronch/i);
         await assertNoRuntimeErrors();
       }
     },

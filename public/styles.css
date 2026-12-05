@@ -13,6 +13,7 @@
   --card-dim: #7c7c88;
 
   --brand-accent: #f05032;
+  --accent-orange: #f05032;
   --font-serif: 'Instrument Serif', Georgia, serif;
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1475,7 +1476,8 @@ audio {
   gap: 14px;
 }
 
-.catalog-raga-card {
+.catalog-raga-card,
+.catalog-item {
   background: var(--card-well);
   border: 1px solid var(--card-border);
   border-radius: 12px;

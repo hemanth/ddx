@@ -544,9 +544,11 @@ function buildPerLocationSiteGrammar(locCount, radCount, siteUnion) {
 }
 
 export function normalizePatientAge(age) {
-  if (age === null || age === undefined || age === '' || typeof age === 'boolean') return 45;
+  if (age === null || age === undefined || typeof age === 'boolean') return 45;
+  if (typeof age === 'string' && age.trim() === '') return 45;
   const num = Number(age);
-  return Number.isFinite(num) && num >= 0 ? num : 45;
+  if (!Number.isFinite(num) || num < 0) return 45;
+  return Math.min(105, Math.round(num));
 }
 
 const NON_SENTENCE_ABBREVS = new Set([
@@ -579,7 +581,7 @@ function splitSentenceBoundariesSafe(text) {
       const isAbbrev =
         NON_SENTENCE_ABBREVS.has(lastWordLower) ||
         (lastWord.length > 0 && lastWord.length <= 3 && isDigitAfter) ||
-        (lastWord.length === 1 && lastWord.includes('.'));
+        (lastWord.length === 1 && ((lastWord >= 'A' && lastWord <= 'Z') || (lastWord >= 'a' && lastWord <= 'z')));
       if (!isAbbrev) {
         parts.push(text.slice(start, i).trim());
         i += 2;
@@ -641,12 +643,42 @@ export function dedupeRepeatedSentences(text) {
   return outLines.join('\n');
 }
 
-export function boundNoteForContext(text, maxChars = 3200) {
+function isSpaceChar(ch) {
+  return ch === ' ' || ch === '\n' || ch === '\t' || ch === '\r';
+}
+
+export function boundNoteForContext(text, maxChars = 3200, headRatio = 0.68) {
   const s = String(text || '').trim();
   if (s.length <= maxChars) return s;
-  const headChars = Math.floor(maxChars * 0.68);
-  const tailChars = maxChars - headChars - 5;
-  return `${s.slice(0, headChars)} ... ${s.slice(-tailChars)}`;
+  const headLimit = Math.floor(maxChars * headRatio);
+  const tailLimit = Math.max(0, maxChars - headLimit - 5);
+
+  let headEnd = headLimit;
+  if (headEnd > 0 && headEnd < s.length && !isSpaceChar(s[headEnd]) && !isSpaceChar(s[headEnd - 1])) {
+    const minHead = Math.floor(headLimit * 0.5);
+    let idx = headEnd;
+    while (idx > minHead && !isSpaceChar(s[idx])) {
+      idx -= 1;
+    }
+    if (idx > minHead && isSpaceChar(s[idx])) {
+      headEnd = idx;
+    }
+  }
+  const head = s.slice(0, headEnd).trimEnd();
+
+  let tailStart = s.length - tailLimit;
+  if (tailStart > 0 && tailStart < s.length && !isSpaceChar(s[tailStart - 1]) && !isSpaceChar(s[tailStart])) {
+    const maxSkip = tailStart + Math.floor(tailLimit * 0.5);
+    let idx = tailStart;
+    while (idx < s.length && idx < maxSkip && !isSpaceChar(s[idx])) {
+      idx += 1;
+    }
+    if (idx < maxSkip && idx < s.length && isSpaceChar(s[idx])) {
+      tailStart = idx + 1;
+    }
+  }
+  const tail = tailLimit > 0 ? s.slice(tailStart).trimStart() : '';
+  return tail ? `${head} ... ${tail}` : head;
 }
 
 export function selectStage3Candidates(candidatePresent, maxScalar = 12) {
@@ -964,7 +996,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     const radLine = hasRad ? `\n- radiations (${JSON.stringify(decomposed.pain_radiations)})` : '';
     const siteNoteContext =
       boundedNoteText.length > 1400
-        ? `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundedNoteText.slice(0, 900)} ... ${boundedNoteText.slice(-300)}`
+        ? `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundNoteForContext(boundedNoteText, 1205, 0.75)}`
         : verifyNoteContext;
     const sitePrompt = `${siteNoteContext}\n\nMap each pain location to 1-2 matching anatomical labels from the allowed DDXPlus anatomical site list below:\n${locLines}${radLine}\n\nClinical anatomy convention: trunk/back pain corresponds to thoracic spine, posterior chest wall, or scapula (not head/neck unless head/neck pain is stated); abdominal pain corresponds to belly, flank, epigastric, hypochondrium, or iliac fossa.\n\nAllowed DDXPlus anatomical sites:\n${gbnf.siteListText}`;
 
@@ -1235,7 +1267,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   if (contextTriggers.length > 0) {
     const triggerNoteContext =
       boundedNoteText.length > 900
-        ? `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundedNoteText.slice(0, 600)} ... ${boundedNoteText.slice(-250)}`
+        ? `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundNoteForContext(boundedNoteText, 855, 0.7)}`
         : verifyNoteContext;
     const symRouterOpts = buildRouterOpts(gbnf.symChunks, 'None of these symptom groups match');
     const symRouterPrompt =
@@ -1316,44 +1348,52 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   return result;
 }
 
+export function buildCompactEvaluationState(state) {
+  const rawVignette = state?.case_metadata?.clinical_vignette || state?.clinical_vignette || null;
+  const dedupedVignette = typeof rawVignette === 'string' ? dedupeRepeatedSentences(rawVignette) : rawVignette;
+  const boundedVignette =
+    typeof dedupedVignette === 'string' && dedupedVignette.length > 800
+      ? boundNoteForContext(dedupedVignette, 805, 0.75)
+      : dedupedVignette;
+  return {
+    rawVignette,
+    dedupedVignette,
+    compactState: JSON.stringify({
+      clinical_vignette: boundedVignette,
+      patient_demographics: state?.patient_demographics,
+      presenting_symptoms_by_information_content: state?.presenting_symptoms_by_information_content?.slice(0, 8),
+      pertinent_negatives_denied: (state?.pertinent_negatives_denied || []).slice(0, 8),
+      medical_history_antecedents: state?.medical_history_antecedents?.slice(0, 6),
+      clinical_decision_rules: state?.clinical_decision_rules
+        ? {
+            estimatedEsiLevel: state.clinical_decision_rules.estimatedEsiLevel,
+            heartScore: state.clinical_decision_rules.heartPathway?.score,
+            wellsPeScore: state.clinical_decision_rules.wellsPe?.score,
+            curb65Score: state.clinical_decision_rules.curb65?.score,
+            redFlags: state.clinical_decision_rules.redFlags
+          }
+        : null,
+      qmr_dt_candidate_shortlist: (state?.qmr_dt_candidate_shortlist || [])
+        .slice(0, 6)
+        .map((c) => ({
+          id: c.id,
+          name: c.name,
+          icd10: c.icd10,
+          organSystem: c.organSystem ?? c.organ_system,
+          bayesianPosterior: c.bayesianPosterior ?? c.qmr_dt_posterior,
+          ddxSeverity: c.ddxSeverity ?? c.ddx_severity_tier
+        }))
+    })
+  };
+}
+
 async function evaluateClinicalState({ requestId = null, state, candidates, organSystems, questions }) {
   if (!engine || !loadedModelId) {
     throw new Error('OpenJev model is not loaded yet. Click "Load OpenJev Model" first.');
   }
 
   const startedAt = performance.now();
-  const rawVignette = state?.case_metadata?.clinical_vignette || state?.clinical_vignette || null;
-  const dedupedVignette = typeof rawVignette === 'string' ? dedupeRepeatedSentences(rawVignette) : rawVignette;
-  const boundedVignette =
-    typeof dedupedVignette === 'string' && dedupedVignette.length > 800
-      ? `${dedupedVignette.slice(0, 600)} ... ${dedupedVignette.slice(-200)}`
-      : dedupedVignette;
-  const compactState = JSON.stringify({
-    clinical_vignette: boundedVignette,
-    patient_demographics: state?.patient_demographics,
-    presenting_symptoms_by_information_content: state?.presenting_symptoms_by_information_content?.slice(0, 8),
-    pertinent_negatives_denied: (state?.pertinent_negatives_denied || []).slice(0, 8),
-    medical_history_antecedents: state?.medical_history_antecedents?.slice(0, 6),
-    clinical_decision_rules: state?.clinical_decision_rules
-      ? {
-          estimatedEsiLevel: state.clinical_decision_rules.estimatedEsiLevel,
-          heartScore: state.clinical_decision_rules.heartPathway?.score,
-          wellsPeScore: state.clinical_decision_rules.wellsPe?.score,
-          curb65Score: state.clinical_decision_rules.curb65?.score,
-          redFlags: state.clinical_decision_rules.redFlags
-        }
-      : null,
-    qmr_dt_candidate_shortlist: (state?.qmr_dt_candidate_shortlist || [])
-      .slice(0, 6)
-      .map(({ id, name, icd10, organSystem, bayesianPosterior, ddxSeverity }) => ({
-        id,
-        name,
-        icd10,
-        organSystem,
-        bayesianPosterior,
-        ddxSeverity
-      }))
-  });
+  const { rawVignette, dedupedVignette, compactState } = buildCompactEvaluationState(state);
 
   const candList = (candidates && candidates.length ? candidates : state?.qmr_dt_candidate_shortlist || DDXPLUS_KB.conditions).slice(0, 12);
   const evalMemoKey = buildEvalMemoKey({

@@ -111,6 +111,7 @@ export function buildClinicalSystemOnePayload(telemetry, metadata = {}) {
       name: c.name,
       icd10: c.icd10,
       organ_system: c.organSystem,
+      ddx_severity_tier: c.ddxSeverity,
       qmr_dt_posterior: c.bayesianPosterior,
       phrank_ic_score: c.phrankIcScore,
       matched_findings: c.matchedSignature.map((s) => s.label),
@@ -393,11 +394,13 @@ export async function extractClinicalFindingsWithTypeSafe(
   const cleanNarrative = String(narrative || '').trim();
   if (!client || !cleanNarrative) return null;
 
+  const rawAgeNum = age !== null && age !== undefined && age !== '' && typeof age !== 'boolean' ? Number(age) : 45;
+  const normalizedAge = Number.isFinite(rawAgeNum) ? Math.max(0, Math.min(105, Math.round(rawAgeNum))) : 45;
   const startedAt = performance.now();
   const state = {
     clinical_note: cleanNarrative,
     patient_demographics: {
-      age: Number(age) || 45,
+      age: normalizedAge,
       sex: String(sex || 'F').toUpperCase().startsWith('M') ? 'M' : 'F'
     }
   };
@@ -693,10 +696,24 @@ function reconstructStructuredEvidences(patientInput, extractedFindings = null) 
   }
 
   const supersededScalarBases = new Set();
+  const extractedAbsentBases = new Set();
   const normalizedExtracted = Array.isArray(extractedFindings)
     ? { present: extractedFindings, absent: [], antecedents: [] }
     : extractedFindings;
   if (normalizedExtracted) {
+    for (const item of normalizedExtracted.absent || []) {
+      const code = getCode(item);
+      if (!code) continue;
+      const base = getBase(code);
+      if (!base || explicitPresentBases.has(base) || clearedBases.has(base)) continue;
+      extractedAbsentBases.add(base);
+      for (const existingKey of [...presentMap.keys()]) {
+        if (existingKey === base || existingKey.startsWith(`${base}_@_` )) {
+          presentMap.delete(existingKey);
+        }
+      }
+      addAbsent(item);
+    }
     for (const item of [
       ...(normalizedExtracted.present || []),
       ...(normalizedExtracted.antecedents || [])
@@ -704,7 +721,7 @@ function reconstructStructuredEvidences(patientInput, extractedFindings = null) 
       const code = getCode(item);
       if (!code) continue;
       const base = getBase(code);
-      if (!base || explicitAbsentBases.has(base)) continue;
+      if (!base || explicitAbsentBases.has(base) || extractedAbsentBases.has(base)) continue;
       if (code === 'E_204_@_V_10') {
         if (!explicitPresentBases.has('E_204') && !explicitClearedTravel) {
           clearedBases.add('E_204');
@@ -728,11 +745,11 @@ function reconstructStructuredEvidences(patientInput, extractedFindings = null) 
       const code = getCode(tok);
       if (!code) continue;
       const base = getBase(code);
-      if (!base || explicitAbsentBases.has(base) || clearedBases.has(base)) continue;
+      if (!base || explicitAbsentBases.has(base) || extractedAbsentBases.has(base) || clearedBases.has(base)) continue;
       if (
-        (PAIN_CHILD_BASES.has(base) && explicitAbsentBases.has('E_53')) ||
-        (RASH_CHILD_BASES.has(base) && explicitAbsentBases.has('E_129')) ||
-        (EDEMA_CHILD_BASES.has(base) && explicitAbsentBases.has('E_151'))
+        (PAIN_CHILD_BASES.has(base) && (explicitAbsentBases.has('E_53') || (extractedAbsentBases.has('E_53') && !explicitPresentBases.has('E_53')))) ||
+        (RASH_CHILD_BASES.has(base) && (explicitAbsentBases.has('E_129') || (extractedAbsentBases.has('E_129') && !explicitPresentBases.has('E_129')))) ||
+        (EDEMA_CHILD_BASES.has(base) && (explicitAbsentBases.has('E_151') || (extractedAbsentBases.has('E_151') && !explicitPresentBases.has('E_151'))))
       ) {
         continue;
       }
@@ -753,11 +770,11 @@ function reconstructStructuredEvidences(patientInput, extractedFindings = null) 
       if (!item?.code) continue;
       const itemCode = String(item.code).trim();
       const base = getBase(itemCode);
-      if (!base || explicitAbsentBases.has(base) || clearedBases.has(base)) continue;
+      if (!base || explicitAbsentBases.has(base) || extractedAbsentBases.has(base) || clearedBases.has(base)) continue;
       if (
-        (PAIN_CHILD_BASES.has(base) && explicitAbsentBases.has('E_53')) ||
-        (RASH_CHILD_BASES.has(base) && explicitAbsentBases.has('E_129')) ||
-        (EDEMA_CHILD_BASES.has(base) && explicitAbsentBases.has('E_151'))
+        (PAIN_CHILD_BASES.has(base) && (explicitAbsentBases.has('E_53') || (extractedAbsentBases.has('E_53') && !explicitPresentBases.has('E_53')))) ||
+        (RASH_CHILD_BASES.has(base) && (explicitAbsentBases.has('E_129') || (extractedAbsentBases.has('E_129') && !explicitPresentBases.has('E_129')))) ||
+        (EDEMA_CHILD_BASES.has(base) && (explicitAbsentBases.has('E_151') || (extractedAbsentBases.has('E_151') && !explicitPresentBases.has('E_151'))))
       ) {
         continue;
       }
@@ -976,7 +993,12 @@ export async function classifySymptomsWithTypeSafe(patientInput, options = {}) {
   });
   const primaryConfidence = Number((diagChoice?.confidence ?? 0.85).toFixed(3));
   let routingGate = 'AUTO_VERIFIED_DIFFERENTIAL';
-  if (winner.ddxSeverity <= 2 || cdrs?.hasCriticalRedFlag || rawAnswers.red_flag_emergency_present?.noul >= 0.7) {
+  if (
+    esiLevel <= 2 ||
+    winner.ddxSeverity <= 2 ||
+    cdrs?.hasCriticalRedFlag ||
+    (rawAnswers.red_flag_emergency_present?.noul >= 0.7 && esiLevel <= 3)
+  ) {
     routingGate = 'RED_FLAG_EMERGENCY_ESCALATION';
   } else if (primaryConfidence < 0.65 || telemetry.activeInquiry.differentialEntropyBits > 1.85) {
     routingGate = 'ACTIVE_INQUIRY_REQUIRED';

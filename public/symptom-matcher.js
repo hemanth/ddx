@@ -1361,27 +1361,41 @@ export function resolveClinicalOrderSet({ winner, cdrs, esiLevel, telemetry, evi
     winnerId !== 'ebola'
   ) {
     const epiBase = PATHOLOGY_ORDER_SETS.epiglottitis;
-    resolved = {
-      workupPathway: epiBase.workupPathway,
-      systemOnePathway: 'airway_laryngoscopy_abg',
-      orderSetTitle: BENIGN_ENT_IDS.has(winnerId)
-        ? 'Airway Red-Flag Escalation (Stridor) Stabilization Order Set'
-        : resolved.orderSetTitle,
-      disposition: 'Resuscitation / Airway Standby · ENT & Anesthesia STAT (Stridor Present)',
-      urgentOrders: [...epiBase.urgentOrders],
-      diagnosticWorkup: [...epiBase.diagnosticWorkup, ...resolved.diagnosticWorkup].slice(0, 5),
-      therapeutics: [...epiBase.therapeutics],
-      returnPrecautions: [...epiBase.returnPrecautions],
-      contraindicatedOrAvoid: [...epiBase.contraindicatedOrAvoid]
-    };
+    if (BENIGN_ENT_IDS.has(winnerId) || !template) {
+      resolved = {
+        workupPathway: epiBase.workupPathway,
+        systemOnePathway: 'airway_laryngoscopy_abg',
+        orderSetTitle: 'Airway Red-Flag Escalation (Stridor) Stabilization Order Set',
+        disposition: 'Resuscitation / Airway Standby · ENT & Anesthesia STAT (Stridor Present)',
+        urgentOrders: [...epiBase.urgentOrders],
+        diagnosticWorkup: [...epiBase.diagnosticWorkup, ...resolved.diagnosticWorkup].slice(0, 5),
+        therapeutics: [...epiBase.therapeutics],
+        returnPrecautions: [...epiBase.returnPrecautions],
+        contraindicatedOrAvoid: [...epiBase.contraindicatedOrAvoid]
+      };
+    } else {
+      const airwayUrgent = 'Keep patient upright; ENT & Anesthesia difficult-airway standby STAT (Stridor Present)';
+      const airwayDx = 'Controlled fiberoptic nasolaryngoscopy & continuous pulse oximetry / humidified O2';
+      if (!resolved.urgentOrders.some((o) => /nasolaryngoscopy|difficult-airway|ENT & Anesthesia/i.test(o))) {
+        resolved.urgentOrders.unshift(airwayUrgent);
+      }
+      if (!resolved.diagnosticWorkup.some((o) => /nasolaryngoscopy|laryngoscopy/i.test(o))) {
+        resolved.diagnosticWorkup.unshift(airwayDx);
+      }
+      if (!/Airway Standby/i.test(resolved.disposition)) {
+        resolved.disposition = `Airway Standby (Stridor Present) · ${resolved.disposition}`;
+      }
+      if (!/Airway Escalation/i.test(resolved.orderSetTitle)) {
+        resolved.orderSetTitle = `${resolved.orderSetTitle} + Airway Escalation`;
+      }
+      resolved.systemOnePathway = 'airway_laryngoscopy_abg';
+    }
   }
 
   // Acuity & Red-Flag Override 2: Anaphylaxis allergen + airway/angioedema guard
-  const hasAnaphylaxisCluster =
-    evidenceSet.has('E_42') && (evidenceSet.has('E_66') || evidenceSet.has('E_214') || evidenceSet.has('E_151'));
+  const hasAnaphylaxisRedFlag = (cdrs?.redFlags || []).some((rf) => /Anaphylaxis/i.test(rf));
   if (
-    hasAnaphylaxisCluster &&
-    (winner?.ddxSeverity ?? 4) <= 2 &&
+    hasAnaphylaxisRedFlag &&
     winnerId !== 'anaphylaxis' &&
     winnerId !== 'scombroid_food_poisoning'
   ) {
@@ -1532,8 +1546,16 @@ export function getClinicianLabel(code) {
   return CLINICIAN_SHORT_LABELS[base] || EVIDENCES_CATALOG[base]?.label || base;
 }
 
+export function normalizeAgeValue(age, fallback = 45) {
+  if (age === null || age === undefined || typeof age === 'boolean') return fallback;
+  if (typeof age === 'string' && age.trim() === '') return fallback;
+  const num = Number(age);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0, Math.min(105, Math.round(num)));
+}
+
 export function ageToBucket(age = 42) {
-  const a = Number(age) || 42;
+  const a = normalizeAgeValue(age, 42);
   if (a < 5) return 'infant';
   if (a < 18) return 'pediatric';
   if (a < 40) return 'young_adult';
@@ -1586,8 +1608,14 @@ export function normalizePatientFeatures({
   const explicitValuedScalarBases = new Set();
   const provenanceByBase = new Map();
 
-  const rawPresentList = [...(evidences || []), ...(presentCodes || [])];
-  const rawAbsentList = [...(absentEvidences || []), ...(absentCodes || [])];
+  const rawPresentList = [
+    ...(Array.isArray(evidences) ? evidences : []),
+    ...(Array.isArray(presentCodes) ? presentCodes : [])
+  ];
+  const rawAbsentList = [
+    ...(Array.isArray(absentEvidences) ? absentEvidences : []),
+    ...(Array.isArray(absentCodes) ? absentCodes : [])
+  ];
 
   const clearBaseTokens = (base) => {
     const prefix = `${base}_@_`;
@@ -1618,10 +1646,12 @@ export function normalizePatientFeatures({
       if (meta?.dataType === 'C') {
         clearValuedTokens(base);
       }
-      const val = ev.split('_@_')[1];
-      const vInt = Number(val);
-      if (meta?.dataType === 'C' && val !== '' && Number.isInteger(vInt) && String(vInt) === val) {
-        const bVal = vInt >= 7 ? 'high' : vInt >= 4 ? 'mod' : 'low';
+      const val = String(ev.split('_@_')[1] ?? '').trim();
+      const vNum = Number(val);
+      const isNumericScale = meta?.dataType === 'C' && Object.keys(meta.values || {}).length === 0;
+      if (isNumericScale && val !== '' && Number.isFinite(vNum)) {
+        const clamped = Math.max(0, Math.min(10, vNum));
+        const bVal = clamped >= 7 ? 'high' : clamped >= 4 ? 'mod' : 'low';
         tokenSet.add(`${base}_@_${bVal}`);
       } else {
         tokenSet.add(ev);
@@ -1697,7 +1727,7 @@ export function normalizePatientFeatures({
       ? { present: extractedFindings, absent: [], antecedents: [] }
       : extractedFindings;
 
-    for (const rawAbs of normalizedExtracted.absent || []) {
+    for (const rawAbs of Array.isArray(normalizedExtracted?.absent) ? normalizedExtracted.absent : []) {
       const parsed = parseNormalizedEvidenceItem(rawAbs, 'system_one');
       if (!parsed) continue;
       const base = parsed.raw.split('_@_')[0];
@@ -1714,8 +1744,8 @@ export function normalizePatientFeatures({
     }
 
     const extractedPositives = [
-      ...(normalizedExtracted.present || []),
-      ...(normalizedExtracted.antecedents || [])
+      ...(Array.isArray(normalizedExtracted?.present) ? normalizedExtracted.present : []),
+      ...(Array.isArray(normalizedExtracted?.antecedents) ? normalizedExtracted.antecedents : [])
     ];
     for (const rawPos of extractedPositives) {
       const parsed = parseNormalizedEvidenceItem(rawPos, 'system_one');
@@ -1817,9 +1847,10 @@ export function normalizePatientFeatures({
   activeAntecedents.sort((a, b) => b.informationContent - a.informationContent);
   absentFindings.sort((a, b) => b.informationContent - a.informationContent);
 
+  const normalizedAge = normalizeAgeValue(age, 45);
   return {
-    age: Number(age) || 45,
-    ageBucket: ageToBucket(age),
+    age: normalizedAge,
+    ageBucket: ageToBucket(normalizedAge),
     sex: String(sex || 'F').toUpperCase().startsWith('M') ? 'M' : 'F',
     featureTokens: [...tokenSet],
     baseCodes,
@@ -1968,7 +1999,18 @@ export function evaluateClinicalDecisionRules(normalized) {
   if (bases.has('E_45')) redFlags.push('Hemoptysis (pulmonary embolism, neoplasm, or cavitary infection risk)');
   if (bases.has('E_14') && bases.has('E_50')) redFlags.push('Rest chest pain with diaphoresis (STEMI / NSTEMI / ACS rule-out)');
   if (bases.has('E_84') && bases.has('E_66')) redFlags.push('Neuromuscular weakness with dyspnea (diaphragmatic / bulbar respiratory risk)');
-  if (bases.has('E_42') && (bases.has('E_66') || bases.has('E_214') || bases.has('E_151'))) {
+  const deniedSet = new Set(normalized.absentCodes || []);
+  const hasMultiSystemAllergy =
+    bases.has('E_151') ||
+    (bases.has('E_129') && (bases.has('E_66') || bases.has('E_214') || bases.has('E_194') || bases.has('E_159'))) ||
+    ((bases.has('E_66') || bases.has('E_214')) && (bases.has('E_194') || bases.has('E_159')));
+  const isPureAsthmaWithDeniedSkinEdema =
+    bases.has('E_124') && !bases.has('E_129') && !bases.has('E_151') && !bases.has('E_194') && !bases.has('E_159');
+  const hasUndiffAllergicResp =
+    (bases.has('E_66') || bases.has('E_214')) &&
+    !(deniedSet.has('E_129') && deniedSet.has('E_151')) &&
+    !isPureAsthmaWithDeniedSkinEdema;
+  if (bases.has('E_42') && (hasMultiSystemAllergy || hasUndiffAllergicResp)) {
     redFlags.push('Allergen exposure with respiratory or angioedema compromise (Anaphylaxis)');
   }
   if (bases.has('E_39')) redFlags.push('Acute confusion / altered mental status');
@@ -2105,7 +2147,16 @@ export function scoreAllPathologies(normalized, options = {}) {
 
     // Apply explicit Pertinent Negatives (LR- = (1 - P(e|D)) / (1 - P(e|not D))) when clinician marks [- Denies]
     for (const negCode of deniedBases) {
-      const pEd = cond.featureProbs[negCode] ?? 0;
+      const evMetaNeg = EVIDENCES_CATALOG[negCode];
+      const negValKeys = evMetaNeg?.values ? Object.keys(evMetaNeg.values) : [];
+      const isBinaryYnCategorical =
+        evMetaNeg?.dataType === 'C' &&
+        negValKeys.length === 2 &&
+        negValKeys.includes('V_12') &&
+        negValKeys.includes('V_10');
+      const pEd = isBinaryYnCategorical
+        ? (cond.featureProbs[`${negCode}_@_V_12`] ?? 0)
+        : (cond.featureProbs[negCode] ?? 0);
       if (pEd > 0.05) {
         const pGlobal = Math.min(0.9, Math.max(0.01, EVIDENCES_CATALOG[negCode]?.globalFrequency ?? 0.08));
         const lrMinus = Math.max(0.04, (1.0 - Math.min(0.96, pEd)) / Math.max(0.1, 1.0 - pGlobal));
@@ -2193,19 +2244,54 @@ export function scoreAllPathologies(normalized, options = {}) {
 
   const candidateNextQuestions = [];
   const candidateCodes = new Set();
+  const unvaluedChartedCodes = new Set();
   const hasActiveRash = seenBases.has('E_129') && !deniedBases.has('E_129');
   const hasActivePain = seenBases.has('E_53') && !deniedBases.has('E_53');
   const hasActiveEdema = seenBases.has('E_151') && !deniedBases.has('E_151');
+  const hasValuedToken = (code) => {
+    const prefix = `${code}_@_`;
+    for (const tok of seenTokens) {
+      if (tok.startsWith(prefix)) return true;
+    }
+    return false;
+  };
 
   for (const c of topCandidates) {
     const condObj = CONDITION_BY_ID.get(c.id);
     for (const sCode of condObj?.allowedSymptoms || []) {
-      if (seenBases.has(sCode) || deniedBases.has(sCode) || sCode === 'E_53' || sCode === 'E_55') {
+      if (deniedBases.has(sCode) || sCode === 'E_53' || sCode === 'E_55') {
         continue;
       }
       if (RASH_FOLLOWUP_CHILDREN.has(sCode) && !hasActiveRash) continue;
       if (PAIN_FOLLOWUP_CHILDREN.has(sCode) && !hasActivePain) continue;
       if (EDEMA_FOLLOWUP_CHILDREN.has(sCode) && !hasActiveEdema) continue;
+      const evMetaCheck = EVIDENCES_CATALOG[sCode];
+      const isUnvaluedMultiOrCat =
+        seenBases.has(sCode) &&
+        (evMetaCheck?.dataType === 'C' || evMetaCheck?.dataType === 'M') &&
+        !hasValuedToken(sCode);
+      if (seenBases.has(sCode) && !isUnvaluedMultiOrCat) {
+        continue;
+      }
+      if (isUnvaluedMultiOrCat) {
+        unvaluedChartedCodes.add(sCode);
+      }
+      candidateCodes.add(sCode);
+    }
+  }
+  for (const sCode of seenBases) {
+    if (deniedBases.has(sCode) || sCode === 'E_53' || sCode === 'E_55' || sCode === 'E_204') continue;
+    if (RASH_FOLLOWUP_CHILDREN.has(sCode) && !hasActiveRash) continue;
+    if (PAIN_FOLLOWUP_CHILDREN.has(sCode) && !hasActivePain) continue;
+    if (EDEMA_FOLLOWUP_CHILDREN.has(sCode) && !hasActiveEdema) continue;
+    const evMetaCheck = EVIDENCES_CATALOG[sCode];
+    if (
+      evMetaCheck &&
+      !evMetaCheck.isAntecedent &&
+      (evMetaCheck.dataType === 'C' || evMetaCheck.dataType === 'M') &&
+      !hasValuedToken(sCode)
+    ) {
+      unvaluedChartedCodes.add(sCode);
       candidateCodes.add(sCode);
     }
   }
@@ -2260,7 +2346,8 @@ export function scoreAllPathologies(normalized, options = {}) {
         }
       }
 
-      if (bestIg <= 0.001) continue;
+      const needsValue = unvaluedChartedCodes.has(code);
+      if (bestIg <= 0.001 && !needsValue) continue;
 
       const valueKeys = Object.keys(evMeta.values || {});
       let inputKind = 'multi_choice';
@@ -2313,6 +2400,7 @@ export function scoreAllPathologies(normalized, options = {}) {
         code,
         dataType: evMeta.dataType,
         inputKind,
+        ...(needsValue ? { needsValue: true } : {}),
         ...(scaleMin !== undefined ? { scaleMin, scaleMax } : {}),
         choices,
         label: evMeta.label,
@@ -2364,7 +2452,9 @@ export function scoreAllPathologies(normalized, options = {}) {
     });
   }
 
-  candidateNextQuestions.sort((a, b) => b.informationGainBits - a.informationGainBits);
+  candidateNextQuestions.sort(
+    (a, b) => Number(Boolean(b.needsValue)) - Number(Boolean(a.needsValue)) || b.informationGainBits - a.informationGainBits
+  );
 
   return {
     rankedByQmr,
@@ -2401,7 +2491,10 @@ export function analyzePatientEncounter(input = {}) {
       absentFindingCount: normalized.absentFindings.length,
       topInformationContentFindings: normalized.activeSymptoms.slice(0, 8),
       activeAntecedents: normalized.activeAntecedents.slice(0, 6),
-      absentFindings: normalized.absentFindings.slice(0, 8)
+      absentFindings: normalized.absentFindings.slice(0, 8),
+      allActiveSymptoms: normalized.activeSymptoms,
+      allActiveAntecedents: normalized.activeAntecedents,
+      allAbsentFindings: normalized.absentFindings
     },
     normalizedFeatures: {
       featureTokens: normalized.featureTokens,

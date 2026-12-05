@@ -60,6 +60,7 @@ let encounterRunSeq = 0;
 let lastExtractedSignature = null;
 let lastExtractedFindings = null;
 let encounterIsInitialBootPreset = false;
+let userInteractedWithEngineMode = false;
 
 const presetPillsEl = document.getElementById('preset-pills');
 const activeCaseBadge = document.getElementById('active-case-id-badge');
@@ -109,6 +110,23 @@ const ESI_SHORT_BADGE = {
   4: 'ESI 4 · LESS URGENT',
   5: 'ESI 5 · OUTPATIENT'
 };
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function readNormalizedAgeInput() {
+  const rawStr = String(ageInput?.value ?? '').trim();
+  if (rawStr === '') return 45;
+  const num = Number(rawStr);
+  if (!Number.isFinite(num)) return 45;
+  return Math.max(0, Math.min(105, Math.round(num)));
+}
 
 function getBrowserApiKey() {
   try {
@@ -188,6 +206,7 @@ function syncEngineModeUI() {
 }
 
 btnModeCloud?.addEventListener('click', () => {
+  userInteractedWithEngineMode = true;
   const wasOpenJev = isOpenJevSelected();
   if (engineModeSelect) engineModeSelect.value = 'typesafe-cloud';
   if (wasOpenJev) {
@@ -197,11 +216,16 @@ btnModeCloud?.addEventListener('click', () => {
       clearTimeout(chartOpenJevTimer);
       chartOpenJevTimer = null;
     }
+    if (openjevLoadingModelId) {
+      resetOpenJevWorker();
+      openjevLoadingModelId = null;
+    }
   }
   syncEngineModeUI();
 });
 
 btnModeOpenjev?.addEventListener('click', () => {
+  userInteractedWithEngineMode = true;
   if (engineModeSelect && !isOpenJevSelected()) {
     engineModeSelect.value = `openjev:${DEFAULT_OPENJEV_MODEL_ID}`;
     encounterRunSeq += 1;
@@ -210,11 +234,16 @@ btnModeOpenjev?.addEventListener('click', () => {
 });
 
 engineModeSelect?.addEventListener('change', () => {
+  userInteractedWithEngineMode = true;
   encounterRunSeq += 1;
   openjevQueuedTask = null;
   if (chartOpenJevTimer) {
     clearTimeout(chartOpenJevTimer);
     chartOpenJevTimer = null;
+  }
+  if (openjevLoadingModelId && (!isOpenJevSelected() || openjevLoadingModelId !== getSelectedOpenJevModelId())) {
+    resetOpenJevWorker();
+    openjevLoadingModelId = null;
   }
   syncEngineModeUI();
 });
@@ -258,7 +287,11 @@ async function triggerOpenJevLoad(modelId = getSelectedOpenJevModelId(), { super
     openjevLoadingModelId = null;
   }
   if (openjevLoadingModelId === modelId) {
-    return loadOpenJevModel(modelId);
+    try {
+      return await loadOpenJevModel(modelId);
+    } catch {
+      return null;
+    }
   }
 
   openjevLoadingModelId = modelId;
@@ -302,6 +335,15 @@ async function triggerOpenJevLoad(modelId = getSelectedOpenJevModelId(), { super
     }
     if (openjevStatusText) openjevStatusText.textContent = `OpenJev Error: ${err?.message || err}`;
     if (loadOpenjevLabel) loadOpenjevLabel.textContent = 'Retry Load Model';
+    if (headerStatusEl && isOpenJevSelected()) {
+      headerStatusEl.textContent = `OPENJEV LOAD FAILED · QMR-DT ACTIVE`;
+    }
+    if (nlpStatusBadge && isOpenJevSelected()) {
+      nlpStatusBadge.textContent = `OpenJev Load Failed (${modelId.toUpperCase()}) · QMR-DT Active`;
+    }
+    if (runBtnLabel && !openjevQueuedTask && isOpenJevSelected()) {
+      runBtnLabel.textContent = 'Update Differential & Triage';
+    }
     return null;
   }
 }
@@ -318,8 +360,7 @@ btnLoadOpenjev?.addEventListener('click', async () => {
     getLoadedOpenJevModelId() === mid
   ) {
     const cleanNarrative = (narrativeInput?.value || '').trim();
-    const rawAge = parseInt(ageInput?.value || '45', 10);
-    const age = Number.isFinite(rawAge) && rawAge > 0 ? Math.min(105, rawAge) : 45;
+    const age = readNormalizedAgeInput();
     const sex = sexSelect?.value || 'F';
     const hasAnyInput =
       activeEvidences.some((e) => e !== 'E_204_@_V_10') ||
@@ -422,13 +463,53 @@ function getAbsentBaseSet() {
   return new Set(absentEvidences.map((e) => e.split('_@_')[0]));
 }
 
-function markEvidencePresent(code, { source = 'manual', skipRun = false } = {}) {
+function isValidSubTokenValue(meta, val) {
+  if (!val || val.includes('<') || val.includes('>') || val.includes('"') || val.includes("'")) {
+    return false;
+  }
+  if (meta?.values && Object.keys(meta.values).length > 0) {
+    return Object.prototype.hasOwnProperty.call(meta.values, val);
+  }
+  if (meta?.dataType === 'C') {
+    if (val === 'low' || val === 'mod' || val === 'high') return true;
+    const num = Number(val);
+    return Number.isFinite(num);
+  }
+  return false;
+}
+
+function markEvidencePresent(code, { source = 'manual', skipRun = false, implied = false } = {}) {
   const raw = String(code || '').trim();
-  const base = raw.split('_@_')[0];
+  const sepIdx = raw.indexOf('_@_');
+  const base = sepIdx >= 0 ? raw.slice(0, sepIdx) : raw;
+  const subVal = sepIdx >= 0 ? raw.slice(sepIdx + 3) : null;
   if (!base || !EVIDENCES_CATALOG[base]) return;
+  const meta = EVIDENCES_CATALOG[base];
+  if (sepIdx >= 0 && !isValidSubTokenValue(meta, subVal)) {
+    return;
+  }
+
+  const parentCode = CHILD_TO_PARENT_EVIDENCE[base] || null;
+  if (parentCode) {
+    const pOverride = manualOverrides.get(parentCode);
+    const parentIsDenied = absentEvidences.includes(parentCode) || pOverride === 'absent';
+    if (source === 'manual') {
+      if (parentIsDenied || !getActiveBaseSet().has(parentCode)) {
+        markEvidencePresent(parentCode, { source: 'manual', skipRun: true, implied: true });
+      }
+    } else if (parentIsDenied || pOverride === 'removed') {
+      return;
+    }
+  }
 
   if (source === 'manual') {
-    manualOverrides.set(base, 'present');
+    if (implied) {
+      if (manualOverrides.get(base) === 'absent' || manualOverrides.get(base) === 'removed') {
+        manualOverrides.delete(base);
+      }
+    } else {
+      manualOverrides.set(base, 'present');
+    }
   }
   absentEvidences = absentEvidences.filter((e) => e.split('_@_')[0] !== base);
 
@@ -439,7 +520,6 @@ function markEvidencePresent(code, { source = 'manual', skipRun = false } = {}) 
     }
     evidenceSources.delete('E_204');
   } else {
-    const meta = EVIDENCES_CATALOG[base];
     if (raw.includes('_@_')) {
       if (meta?.dataType === 'C') {
         activeEvidences = activeEvidences.filter((e) => e.split('_@_')[0] !== base);
@@ -455,8 +535,9 @@ function markEvidencePresent(code, { source = 'manual', skipRun = false } = {}) 
     } else if (!activeEvidences.some((e) => e === raw || e.split('_@_')[0] === base)) {
       activeEvidences.push(raw);
     }
-    evidenceSources.set(base, source);
-    tokenSources.set(raw, source);
+    const effectiveSrc = implied && source === 'manual' ? 'implied_manual' : source;
+    evidenceSources.set(base, effectiveSrc);
+    tokenSources.set(raw, effectiveSrc);
   }
 
   if (!skipRun) {
@@ -476,16 +557,12 @@ function scheduleChartRun() {
   }
 }
 
-function pruneHpiChildrenForParent(parentBase) {
+function pruneChildrenForParent(parentBase) {
   if (parentBase !== 'E_53' && parentBase !== 'E_129' && parentBase !== 'E_151') return;
   const prunedChildBases = new Set();
   activeEvidences = activeEvidences.filter((tok) => {
     const childBase = tok.split('_@_')[0];
-    if (
-      CHILD_TO_PARENT_EVIDENCE[childBase] === parentBase &&
-      tokenSources.get(tok) === 'hpi_system_one' &&
-      manualOverrides.get(childBase) !== 'present'
-    ) {
+    if (CHILD_TO_PARENT_EVIDENCE[childBase] === parentBase) {
       tokenSources.delete(tok);
       prunedChildBases.add(childBase);
       return false;
@@ -493,10 +570,9 @@ function pruneHpiChildrenForParent(parentBase) {
     return true;
   });
   for (const childBase of prunedChildBases) {
-    if (!activeEvidences.some((e) => e.split('_@_')[0] === childBase)) {
-      if (evidenceSources.get(childBase) === 'hpi_system_one') {
-        evidenceSources.delete(childBase);
-      }
+    evidenceSources.delete(childBase);
+    if (manualOverrides.get(childBase) === 'present') {
+      manualOverrides.delete(childBase);
     }
   }
 }
@@ -506,8 +582,8 @@ function markEvidenceAbsent(code, { source = 'manual', skipRun = false } = {}) {
   if (!base || !EVIDENCES_CATALOG[base]) return;
   if (source === 'manual') {
     manualOverrides.set(base, 'absent');
-    pruneHpiChildrenForParent(base);
   }
+  pruneChildrenForParent(base);
   activeEvidences = activeEvidences.filter((e) => e.split('_@_')[0] !== base);
   for (const k of [...tokenSources.keys()]) {
     if (k === base || k.startsWith(`${base}_@_` )) tokenSources.delete(k);
@@ -524,7 +600,7 @@ function markEvidenceAbsent(code, { source = 'manual', skipRun = false } = {}) {
 function removeEvidenceCompletely(code) {
   const base = String(code || '').split('_@_')[0];
   manualOverrides.set(base, 'removed');
-  pruneHpiChildrenForParent(base);
+  pruneChildrenForParent(base);
   activeEvidences = activeEvidences.filter((e) => e.split('_@_')[0] !== base);
   absentEvidences = absentEvidences.filter((e) => e.split('_@_')[0] !== base);
   evidenceSources.delete(base);
@@ -634,22 +710,35 @@ function renderRosTabsAndChart() {
       { id: 'charted', label: `Active Patient Chart (${posBases.length} + / ${negBases.length} −)` },
       ...DOCTOR_ROS_GROUPS.map((g) => ({ id: g.id, label: g.label }))
     ];
-    rosTabsBar.innerHTML = tabs
-      .map(
-        (t) => `
-        <button type="button" class="ros-tab-btn ${activeRosTab === t.id ? 'active' : ''}" data-ros-tab="${t.id}">
-          ${t.label}
-        </button>
-      `
-      )
-      .join('');
-
-    rosTabsBar.querySelectorAll('[data-ros-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        activeRosTab = btn.getAttribute('data-ros-tab') || 'charted';
-        renderRosTabsAndChart();
+    rosTabsBar.setAttribute('role', 'tablist');
+    const existingBtns = rosTabsBar.querySelectorAll('[data-ros-tab]');
+    if (existingBtns.length === tabs.length) {
+      tabs.forEach((t, idx) => {
+        const btn = existingBtns[idx];
+        const isActive = activeRosTab === t.id;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+        btn.textContent = t.label;
       });
-    });
+    } else {
+      rosTabsBar.innerHTML = tabs
+        .map(
+          (t) => `
+          <button type="button" role="tab" aria-selected="${activeRosTab === t.id ? 'true' : 'false'}" class="ros-tab-btn ${activeRosTab === t.id ? 'active' : ''}" data-ros-tab="${escapeHtml(t.id)}">
+            ${escapeHtml(t.label)}
+          </button>
+        `
+        )
+        .join('');
+
+      rosTabsBar.querySelectorAll('[data-ros-tab]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          activeRosTab = btn.getAttribute('data-ros-tab') || 'charted';
+          renderRosTabsAndChart();
+        });
+      });
+    }
   }
 
   // Render Quick-Toggle Grid if an organ system tab is selected
@@ -670,12 +759,12 @@ function renderRosTabsAndChart() {
             return `
               <div class="ros-item-card ${stateClass}">
                 <div class="ros-item-label">
-                  <strong>${item.shortLabel}</strong>
-                  <small>${item.code}</small>
+                  <strong>${escapeHtml(item.shortLabel)}</strong>
+                  <small>${escapeHtml(item.code)}</small>
                 </div>
                 <div class="ros-item-actions">
-                  <button type="button" class="ros-toggle-btn pos ${isPos ? 'active' : ''}" data-ros-pos="${item.code}" title="Mark Present (+)">+ Yes</button>
-                  <button type="button" class="ros-toggle-btn neg ${isNeg ? 'active' : ''}" data-ros-neg="${item.code}" title="Mark Denied / Pertinent Negative (−)">− No</button>
+                  <button type="button" class="ros-toggle-btn pos ${isPos ? 'active' : ''}" data-ros-pos="${escapeHtml(item.code)}" title="Mark Present (+)">+ Yes</button>
+                  <button type="button" class="ros-toggle-btn neg ${isNeg ? 'active' : ''}" data-ros-neg="${escapeHtml(item.code)}" title="Mark Denied / Pertinent Negative (−)">− No</button>
                 </div>
               </div>
             `;
@@ -746,7 +835,10 @@ function renderRosTabsAndChart() {
   const renderChip = (item, mode) => {
     const detStr = item.details?.length ? ` (${item.details.slice(0, 4).join(', ')})` : '';
     const prefix = mode === 'neg' ? '− Denies: ' : mode === 'pmh' ? 'Hx: ' : '+ ';
-    const flipAttr = mode === 'neg' ? `data-flip-pos="${item.code}"` : `data-flip-neg="${item.code}"`;
+    const flipAttr =
+      mode === 'neg'
+        ? `data-flip-pos="${escapeHtml(item.code)}"`
+        : `data-flip-neg="${escapeHtml(item.code)}"`;
     const flipTitle = mode === 'neg' ? 'Click to switch to + Present' : 'Click to switch to − Denies (Pertinent Negative)';
     const rawSrc = evidenceSources.get(item.code) || 'manual';
     const srcLabel =
@@ -756,12 +848,12 @@ function renderRosTabsAndChart() {
           ? 'Preset'
           : 'Manual';
     return `
-      <span class="evidence-chip ${mode === 'neg' ? 'denied-chip' : mode === 'pmh' ? 'antecedent' : 'positive-chip'}" title="${item.fullLabel} (${item.code} · IC ${item.ic.toFixed(1)} nats · ${srcLabel})">
-        <button type="button" class="chip-flip-btn" ${flipAttr} title="${flipTitle}">
-          <strong>${prefix}${item.clinicianLabel}${detStr}</strong>
+      <span class="evidence-chip ${mode === 'neg' ? 'denied-chip' : mode === 'pmh' ? 'antecedent' : 'positive-chip'}" title="${escapeHtml(item.fullLabel)} (${escapeHtml(item.code)} · IC ${item.ic.toFixed(1)} nats · ${escapeHtml(srcLabel)})">
+        <button type="button" class="chip-flip-btn" ${flipAttr} title="${escapeHtml(flipTitle)}">
+          <strong>${escapeHtml(prefix)}${escapeHtml(item.clinicianLabel)}${escapeHtml(detStr)}</strong>
         </button>
-        <span class="chip-source-badge">${srcLabel}</span>
-        <button type="button" class="chip-remove" data-remove-code="${item.code}" aria-label="Remove ${item.clinicianLabel}">×</button>
+        <span class="chip-source-badge">${escapeHtml(srcLabel)}</span>
+        <button type="button" class="chip-remove" data-remove-code="${escapeHtml(item.code)}" aria-label="Remove ${escapeHtml(item.clinicianLabel)}">×</button>
       </span>
     `;
   };
@@ -845,12 +937,12 @@ evidenceSearchInput?.addEventListener('input', () => {
       (m) => `
       <div class="evidence-result-item">
         <div>
-          <strong>${getClinicianLabel(m.code)}</strong>
-          <div style="font-size:0.76rem; color:var(--card-muted);">${m.label} (${m.code} · ${m.isAntecedent ? 'PMH / Risk Factor' : 'Symptom'})</div>
+          <strong>${escapeHtml(getClinicianLabel(m.code))}</strong>
+          <div style="font-size:0.76rem; color:var(--card-muted);">${escapeHtml(m.label)} (${escapeHtml(m.code)} · ${m.isAntecedent ? 'PMH / Risk Factor' : 'Symptom'})</div>
         </div>
         <div class="search-item-actions">
-          <button type="button" class="ros-toggle-btn pos" data-search-pos="${m.code}">+ Present</button>
-          <button type="button" class="ros-toggle-btn neg" data-search-neg="${m.code}">− Denies</button>
+          <button type="button" class="ros-toggle-btn pos" data-search-pos="${escapeHtml(m.code)}">+ Present</button>
+          <button type="button" class="ros-toggle-btn neg" data-search-neg="${escapeHtml(m.code)}">− Denies</button>
         </div>
       </div>
     `
@@ -897,6 +989,8 @@ function resetBlankPatient() {
     chartOpenJevTimer = null;
   }
   if (narrativeInput) narrativeInput.value = '';
+  if (ageInput) ageInput.value = '45';
+  if (sexSelect) sexSelect.value = 'F';
   if (activeCaseBadge) activeCaseBadge.textContent = 'CASE: CUSTOM PATIENT CHART';
   presetPillsEl?.querySelectorAll('.sample-pill').forEach((btn) => btn.classList.remove('active'));
   renderRosTabsAndChart();
@@ -922,12 +1016,59 @@ narrativeInput?.addEventListener('input', () => {
   }, 700);
 });
 
-ageInput?.addEventListener('change', () =>
-  runCurrentEncounter({ animate: false, skipOpenJev: Boolean(narrativeDebounceTimer) })
+let pointerDownInsideWorkbench = false;
+let pendingDemographicRun = false;
+let pendingDemographicTimer = null;
+
+function flushPendingDemographicRun() {
+  if (pendingDemographicTimer) {
+    clearTimeout(pendingDemographicTimer);
+    pendingDemographicTimer = null;
+  }
+  if (pendingDemographicRun) {
+    pendingDemographicRun = false;
+    runCurrentEncounter({ animate: false, skipOpenJev: Boolean(narrativeDebounceTimer) });
+  }
+}
+
+document.addEventListener(
+  'pointerdown',
+  () => {
+    pointerDownInsideWorkbench = true;
+    setTimeout(() => {
+      pointerDownInsideWorkbench = false;
+      flushPendingDemographicRun();
+    }, 400);
+  },
+  true
 );
-sexSelect?.addEventListener('change', () =>
-  runCurrentEncounter({ animate: false, skipOpenJev: Boolean(narrativeDebounceTimer) })
+
+document.addEventListener(
+  'pointerup',
+  () => {
+    setTimeout(() => {
+      pointerDownInsideWorkbench = false;
+      flushPendingDemographicRun();
+    }, 25);
+  },
+  true
 );
+
+function handleDemographicChange() {
+  if (pointerDownInsideWorkbench) {
+    pendingDemographicRun = true;
+    if (pendingDemographicTimer) clearTimeout(pendingDemographicTimer);
+    pendingDemographicTimer = setTimeout(() => {
+      pointerDownInsideWorkbench = false;
+      flushPendingDemographicRun();
+    }, 350);
+    return;
+  }
+  runCurrentEncounter({ animate: false, skipOpenJev: Boolean(narrativeDebounceTimer) });
+}
+
+ageInput?.addEventListener('change', handleDemographicChange);
+sexSelect?.addEventListener('change', handleDemographicChange);
 
 // Load Preset Clinical Case
 function loadPresetCase(preset, { skipOpenJev = false, isInitialBoot = false } = {}) {
@@ -973,9 +1114,9 @@ function initPresetPills() {
   presetPillsEl.innerHTML = presets
     .map(
       (p, idx) => `
-      <button type="button" class="sample-pill ${idx === 0 ? 'active' : ''}" data-case-id="${p.caseId}">
+      <button type="button" class="sample-pill ${idx === 0 ? 'active' : ''}" data-case-id="${escapeHtml(p.caseId)}">
         <span class="pill-dot"></span>
-        <span>${p.groundTruthName} (${p.age}${p.sex} · ${p.icd10})</span>
+        <span>${escapeHtml(p.groundTruthName)} (${escapeHtml(p.age)}${escapeHtml(p.sex)} · ${escapeHtml(p.icd10)})</span>
       </button>
     `
     )
@@ -1010,9 +1151,22 @@ function buildClinicalMdmNote(data) {
   const orderSet = getResolvedOrderSet(data);
   const orderTitle = orderSet.orderSetTitle || orderSet.title || 'Clinical Order Set';
 
-  const posList = (evSum.topInformationContentFindings || []).map((f) => f.clinicianLabel || getClinicianLabel(f.code));
-  const negList = (evSum.absentFindings || []).map((f) => f.clinicianLabel || getClinicianLabel(f.code));
-  const pmhList = (evSum.activeAntecedents || []).map((f) => f.clinicianLabel || getClinicianLabel(f.code));
+  const formatMdmFinding = (f) => {
+    const lbl = f.clinicianLabel || getClinicianLabel(f.code);
+    const meta = EVIDENCES_CATALOG[f.code];
+    const chartDetails = activeEvidences
+      .filter((e) => e.startsWith(`${f.code}_@_` ))
+      .map((e) => {
+        const v = e.slice(f.code.length + 3);
+        return meta?.values?.[v] || v;
+      });
+    const detArr = chartDetails.length ? chartDetails : Array.isArray(f.details) ? f.details : [];
+    const det = detArr.length ? ` (${detArr.join(', ')})` : '';
+    return `${lbl}${det}`;
+  };
+  const posList = (evSum.allActiveSymptoms || evSum.topInformationContentFindings || []).map(formatMdmFinding);
+  const negList = (evSum.allAbsentFindings || evSum.absentFindings || []).map((f) => f.clinicianLabel || getClinicianLabel(f.code));
+  const pmhList = (evSum.allActiveAntecedents || evSum.activeAntecedents || []).map(formatMdmFinding);
   const hpiText = (narrativeInput?.value || '').trim() || `${demo.age}yo ${demo.sex} presenting for acute clinical evaluation.`;
 
   const lines = [
@@ -1052,11 +1206,32 @@ function buildClinicalMdmNote(data) {
 }
 
 function updateNlpBadgeFromClassification(data) {
+  const modelStr = String(data?.engine?.model || '');
+  const fallbackMatch = modelStr.match(/fallback\s*\(([^)]+)\)/i);
+  const extErr = data?.extraction?.error || '';
+  const hasApiError = Boolean(extErr || fallbackMatch);
+
+  if (hasApiError && !isOpenJevSelected()) {
+    const httpMatch = `${extErr} ${modelStr}`.match(/HTTP\s*(\d+)/i);
+    const codeLabel = httpMatch ? `HTTP ${httpMatch[1]}` : fallbackMatch?.[1] || 'ERROR';
+    if (apiKeyStatusBadge) {
+      apiKeyStatusBadge.textContent = `KEY REJECTED (${codeLabel})`;
+    }
+  } else if (data?.engine?.liveApi && !isOpenJevSelected()) {
+    updateApiKeyBadge();
+  }
+
   if (nlpStatusBadge && data?.telemetry?.evidenceSummary) {
     const posCnt =
       data.telemetry.evidenceSummary.activeSymptomCount + data.telemetry.evidenceSummary.activeAntecedentCount;
     const negCnt = data.telemetry.evidenceSummary.absentFindingCount || 0;
-    nlpStatusBadge.textContent = `System One Chart: ${posCnt} Present (+) · ${negCnt} Denied (−)`;
+    const baseText = `System One Chart: ${posCnt} Present (+) · ${negCnt} Denied (−)`;
+    if (hasApiError && !isOpenJevSelected()) {
+      const errLabel = extErr || `API Fallback (${fallbackMatch?.[1] || 'Error'})`;
+      nlpStatusBadge.textContent = `API Warning (${errLabel}) · ${baseText}`;
+    } else {
+      nlpStatusBadge.textContent = baseText;
+    }
   }
 }
 
@@ -1079,7 +1254,7 @@ async function drainOpenJevQueue() {
           nlpStatusBadge.textContent = `Queued · Loading ${targetModelId.toUpperCase()}...`;
         }
         if (runBtnLabel) runBtnLabel.textContent = 'Queued for OpenJev...';
-        await triggerOpenJevLoad(targetModelId);
+        await triggerOpenJevLoad(targetModelId, { supersede: true });
       }
 
       if (
@@ -1171,6 +1346,11 @@ async function drainOpenJevQueue() {
 }
 
 async function runCurrentEncounter({ animate = false, forceExtract = false, skipOpenJev = false } = {}) {
+  pendingDemographicRun = false;
+  if (pendingDemographicTimer) {
+    clearTimeout(pendingDemographicTimer);
+    pendingDemographicTimer = null;
+  }
   if (!skipOpenJev) {
     encounterIsInitialBootPreset = false;
     if (narrativeDebounceTimer) {
@@ -1186,8 +1366,7 @@ async function runCurrentEncounter({ animate = false, forceExtract = false, skip
   encounterRunSeq += 1;
   const mySeq = encounterRunSeq;
 
-  const rawAge = parseInt(ageInput?.value || '45', 10);
-  const age = Number.isFinite(rawAge) && rawAge > 0 ? Math.min(105, rawAge) : 45;
+  const age = readNormalizedAgeInput();
   const sex = sexSelect?.value || 'F';
   const narrative = narrativeInput?.value || '';
   const cleanNarrative = narrative.trim();
@@ -1244,6 +1423,9 @@ async function runCurrentEncounter({ animate = false, forceExtract = false, skip
         currentClassification = data;
         renderClassification(data, { animate: false });
         updateNlpBadgeFromClassification(data);
+      } else if (!resp.ok && mySeq === encounterRunSeq && !isOpenJevSelected()) {
+        if (apiKeyStatusBadge) apiKeyStatusBadge.textContent = `API ERROR (HTTP ${resp.status})`;
+        if (nlpStatusBadge) nlpStatusBadge.textContent = `API Error (HTTP ${resp.status}) · QMR-DT Fallback Active`;
       }
     } catch {
       // keep browser QMR-DT result
@@ -1353,16 +1535,19 @@ function renderClassification(data, { animate = true } = {}) {
         ? `⚠ ACTIVE EMERGENCY RED FLAGS (${cdrs.redFlags.length}) & CONFIRMED FINDINGS:`
         : `CONFIRMED CLINICAL FINDINGS SUPPORTING ${w.name.toUpperCase()}:`;
     }
-    const distinctBases = data.telemetry?.distinctBaseEvidences ?? activeEvidences.length;
+    const distinctBases =
+      data.telemetry?.evidenceSummary?.distinctBaseEvidences ??
+      data.telemetry?.distinctBaseEvidences ??
+      activeEvidences.length;
     const isSparse = distinctBases > 0 && distinctBases <= 3 && !hasRedFlags;
     const matchedStr = w.matchedSignature.length
-      ? w.matchedSignature.map((s) => `✓ ${getClinicianLabel(s.code)}`).join(' · ')
+      ? w.matchedSignature.map((s) => `✓ ${escapeHtml(getClinicianLabel(s.code))}`).join(' · ')
       : 'Evaluated from presenting HPI and demographic profile';
     const sparseNoteHtml = isSparse
       ? `<div class="sparse-uncertainty-cue" style="margin-top:6px;font-size:11.5px;color:var(--muted,#52525b);">Sparse input (${distinctBases} finding${distinctBases === 1 ? '' : 's'}) · Limited to 49 DDXPlus conditions; answer follow-up questions to narrow.</div>`
       : '';
     const redFlagHtml = hasRedFlags
-      ? `<div class="red-flag-items">${cdrs.redFlags.map((rf) => `<span class="red-flag-pill">⚠ ${rf}</span>`).join('')}</div>`
+      ? `<div class="red-flag-items">${cdrs.redFlags.map((rf) => `<span class="red-flag-pill">⚠ ${escapeHtml(rf)}</span>`).join('')}</div>`
       : '';
     sigEl.innerHTML = `${redFlagHtml}<div class="matched-sig-line">${matchedStr}</div>${sparseNoteHtml}`;
   }
@@ -1402,7 +1587,7 @@ function renderClassification(data, { animate = true } = {}) {
         <li class="order-check-item">
           <label class="order-check-label">
             <input type="checkbox" class="order-checkbox" data-order-idx="${idx}" ${isChecked ? 'checked' : ''} />
-            <span><span class="order-cat-tag ${item.isUrgent ? 'urgent' : ''}">${item.cat}</span>${item.text}</span>
+            <span><span class="order-cat-tag ${item.isUrgent ? 'urgent' : ''}">${escapeHtml(item.cat)}</span>${escapeHtml(item.text)}</span>
           </label>
         </li>
       `;
@@ -1427,7 +1612,7 @@ function renderClassification(data, { animate = true } = {}) {
   if (ordersReturnEl) {
     if (orderSet.returnPrecautions?.length) {
       ordersReturnEl.removeAttribute('hidden');
-      ordersReturnEl.innerHTML = `<strong>RETURN PRECAUTIONS:</strong> ${orderSet.returnPrecautions.join(' · ')}`;
+      ordersReturnEl.innerHTML = `<strong>RETURN PRECAUTIONS:</strong> ${orderSet.returnPrecautions.map(escapeHtml).join(' · ')}`;
     } else {
       ordersReturnEl.setAttribute('hidden', '');
       ordersReturnEl.textContent = '';
@@ -1436,7 +1621,7 @@ function renderClassification(data, { animate = true } = {}) {
   if (ordersAvoidEl) {
     if (orderSet.contraindicatedOrAvoid?.length) {
       ordersAvoidEl.removeAttribute('hidden');
-      ordersAvoidEl.innerHTML = `<strong>AVOID / LOW-VALUE:</strong> ${orderSet.contraindicatedOrAvoid.join(' · ')}`;
+      ordersAvoidEl.innerHTML = `<strong>AVOID / LOW-VALUE:</strong> ${orderSet.contraindicatedOrAvoid.map(escapeHtml).join(' · ')}`;
     } else {
       ordersAvoidEl.setAttribute('hidden', '');
       ordersAvoidEl.textContent = '';
@@ -1477,12 +1662,12 @@ function renderClassification(data, { animate = true } = {}) {
             <button type="button" class="voi-value-pill" data-voi-value="8">Severe (8/10)</button>
           </div>
           <div class="voi-q-range-row">
-            <input type="range" min="${minV}" max="${maxV}" value="5" data-voi-code="${q.code}" aria-label="${getClinicianLabel(q.code)} scale" />
+            <input type="range" min="${minV}" max="${maxV}" value="5" data-voi-code="${escapeHtml(q.code)}" aria-label="${escapeHtml(getClinicianLabel(q.code))} scale" />
             <span class="voi-range-val">5/${maxV}</span>
-            <button type="button" class="voi-apply-btn" data-voi-apply="${q.code}">Apply</button>
+            <button type="button" class="voi-apply-btn" data-voi-apply="${escapeHtml(q.code)}">Apply</button>
           </div>
           <div class="voi-q-actions">
-            <button type="button" class="voi-action-btn no" data-voi-no="${q.code}">− None / Denies</button>
+            <button type="button" class="voi-action-btn no" data-voi-no="${escapeHtml(q.code)}">− None / Denies</button>
           </div>
         `;
       }
@@ -1490,12 +1675,9 @@ function renderClassification(data, { animate = true } = {}) {
       if (dType === 'C' || dType === 'M') {
         if (valKeys.length === 2 && valKeys.includes('V_12') && valKeys.includes('V_10')) {
           return `
-            <div class="voi-q-value-pills">
-              <button type="button" class="voi-value-pill" data-voi-value="V_12">+ Yes</button>
-              <button type="button" class="voi-value-pill" data-voi-value="V_10">− No</button>
-            </div>
             <div class="voi-q-actions">
-              <button type="button" class="voi-action-btn no" data-voi-no="${q.code}">− Denies</button>
+              <button type="button" class="voi-action-btn yes" data-voi-value="V_12">+ Yes</button>
+              <button type="button" class="voi-action-btn no" data-voi-no="${escapeHtml(q.code)}">− No</button>
             </div>
           `;
         }
@@ -1528,28 +1710,28 @@ function renderClassification(data, { animate = true } = {}) {
           <div class="voi-q-value-pills">
             ${topChoices
               .slice(0, 4)
-              .map((c) => `<button type="button" class="voi-value-pill" data-voi-value="${c.vCode}">${c.label}</button>`)
+              .map((c) => `<button type="button" class="voi-value-pill" data-voi-value="${escapeHtml(c.vCode)}">${escapeHtml(c.label)}</button>`)
               .join('')}
           </div>
           <div class="voi-q-select-row">
-            <select class="studio-select" data-voi-code="${q.code}" aria-label="${getClinicianLabel(q.code)} options">
+            <select class="studio-select" data-voi-code="${escapeHtml(q.code)}" aria-label="${escapeHtml(getClinicianLabel(q.code))} options">
               <option value="">Select finding...</option>
-              ${allOptions.map((o) => `<option value="${o.vCode}">${o.label}</option>`).join('')}
+              ${allOptions.map((o) => `<option value="${escapeHtml(o.vCode)}">${escapeHtml(o.label)}</option>`).join('')}
             </select>
-            <button type="button" class="voi-apply-btn" data-voi-apply="${q.code}">Apply</button>
+            <button type="button" class="voi-apply-btn" data-voi-apply="${escapeHtml(q.code)}">Apply</button>
           </div>
           <div class="voi-q-actions">
-            <button type="button" class="voi-action-btn no" data-voi-no="${q.code}">− No / Denies</button>
+            <button type="button" class="voi-action-btn no" data-voi-no="${escapeHtml(q.code)}">− No / Denies</button>
           </div>
         `;
       }
 
       return `
         <div class="voi-q-actions">
-          <button type="button" class="voi-action-btn yes" data-voi-yes="${q.code}">
+          <button type="button" class="voi-action-btn yes" data-voi-yes="${escapeHtml(q.code)}">
             + Yes (Present)
           </button>
-          <button type="button" class="voi-action-btn no" data-voi-no="${q.code}">
+          <button type="button" class="voi-action-btn no" data-voi-no="${escapeHtml(q.code)}">
             − No (Denies)
           </button>
         </div>
@@ -1560,14 +1742,14 @@ function renderClassification(data, { animate = true } = {}) {
       ? nextQs
           .map(
             (q) => `
-          <div class="voi-question-card" data-voi-code="${q.code}">
+          <div class="voi-question-card" data-voi-code="${escapeHtml(q.code)}">
             <div class="voi-q-top">
-              <span class="voi-q-title">${getClinicianLabel(q.code)}</span>
+              <span class="voi-q-title">${escapeHtml(getClinicianLabel(q.code))}</span>
               <span class="voi-q-gain">ΔH −${q.informationGainBits.toFixed(2)} bits</span>
             </div>
-            <div class="voi-q-prompt">“${q.question}”</div>
+            <div class="voi-q-prompt">“${escapeHtml(q.question)}”</div>
             <div class="voi-q-sub">
-              Evaluates <strong>${q.discriminatesFor}</strong> (Sensitivity ${(q.sensitivityInTarget * 100).toFixed(0)}%)
+              Evaluates <strong>${escapeHtml(q.discriminatesFor)}</strong> (Sensitivity ${(q.sensitivityInTarget * 100).toFixed(0)}%)
             </div>
             ${renderVoiActionsHtml(q)}
           </div>
@@ -1630,36 +1812,36 @@ function renderClassification(data, { animate = true } = {}) {
       <div class="cdr-card ${cdrs.heartPathway.score >= 4 ? 'alert' : ''}">
         <div class="cdr-card-top">
           <span class="mono-label">MODIFIED HEART PATHWAY</span>
-          <span class="cdr-tier-pill ${cdrs.heartPathway.score >= 4 ? 'high' : ''}">${cdrs.heartPathway.tier}</span>
+          <span class="cdr-tier-pill ${cdrs.heartPathway.score >= 4 ? 'high' : ''}">${escapeHtml(cdrs.heartPathway.tier)}</span>
         </div>
         <span class="cdr-score-val">${cdrs.heartPathway.score} / ${cdrs.heartPathway.maxScore} pts</span>
-        <p class="cdr-rec-text">${cdrs.heartPathway.recommendation || ''}</p>
+        <p class="cdr-rec-text">${escapeHtml(cdrs.heartPathway.recommendation || '')}</p>
         <div class="cdr-criteria-list">
-          ${(cdrs.heartPathway.matchedCriteria || []).join(' · ') || 'No ACS criteria active'}
+          ${(cdrs.heartPathway.matchedCriteria || []).map(escapeHtml).join(' · ') || 'No ACS criteria active'}
         </div>
       </div>
 
       <div class="cdr-card ${cdrs.wellsPe.score >= 4.5 ? 'alert' : ''}">
         <div class="cdr-card-top">
           <span class="mono-label">WELLS PE CRITERIA</span>
-          <span class="cdr-tier-pill ${cdrs.wellsPe.score >= 4.5 ? 'high' : ''}">${cdrs.wellsPe.tier}</span>
+          <span class="cdr-tier-pill ${cdrs.wellsPe.score >= 4.5 ? 'high' : ''}">${escapeHtml(cdrs.wellsPe.tier)}</span>
         </div>
         <span class="cdr-score-val">${cdrs.wellsPe.score.toFixed(1)} pts</span>
-        <p class="cdr-rec-text">${cdrs.wellsPe.recommendation || ''}</p>
+        <p class="cdr-rec-text">${escapeHtml(cdrs.wellsPe.recommendation || '')}</p>
         <div class="cdr-criteria-list">
-          ${(cdrs.wellsPe.matchedCriteria || []).join(' · ') || 'No VTE/PE criteria active'}
+          ${(cdrs.wellsPe.matchedCriteria || []).map(escapeHtml).join(' · ') || 'No VTE/PE criteria active'}
         </div>
       </div>
 
       <div class="cdr-card ${cdrs.curb65.score >= 2 ? 'alert' : ''}">
         <div class="cdr-card-top">
           <span class="mono-label">CURB-65 PNEUMONIA</span>
-          <span class="cdr-tier-pill ${cdrs.curb65.score >= 2 ? 'high' : ''}">${cdrs.curb65.tier}</span>
+          <span class="cdr-tier-pill ${cdrs.curb65.score >= 2 ? 'high' : ''}">${escapeHtml(cdrs.curb65.tier)}</span>
         </div>
         <span class="cdr-score-val">${cdrs.curb65.score} / ${cdrs.curb65.maxScore} pts</span>
-        <p class="cdr-rec-text">${cdrs.curb65.recommendation || ''}</p>
+        <p class="cdr-rec-text">${escapeHtml(cdrs.curb65.recommendation || '')}</p>
         <div class="cdr-criteria-list">
-          ${(cdrs.curb65.matchedCriteria || []).join(' · ') || 'Score 0 (Low mortality risk)'}
+          ${(cdrs.curb65.matchedCriteria || []).map(escapeHtml).join(' · ') || 'Score 0 (Low mortality risk)'}
         </div>
       </div>
 
@@ -1669,9 +1851,9 @@ function renderClassification(data, { animate = true } = {}) {
           <span class="cdr-tier-pill ${cdrs.hasCriticalRedFlag ? 'high' : ''}">${cdrs.hasCriticalRedFlag ? 'ESCALATE NOW' : 'CLEAR'}</span>
         </div>
         <span class="cdr-score-val">${cdrs.redFlags.length} Active</span>
-        <p class="cdr-rec-text">${cdrs.redFlags[0] || 'No immediate life-threatening red flag triggers detected.'}</p>
+        <p class="cdr-rec-text">${escapeHtml(cdrs.redFlags[0] || 'No immediate life-threatening red flag triggers detected.')}</p>
         <div class="cdr-criteria-list">
-          Triage: ${ESI_LABELS[esiLvl]}
+          Triage: ${escapeHtml(ESI_LABELS[esiLvl])}
         </div>
       </div>
     `;
@@ -1686,16 +1868,16 @@ function renderClassification(data, { animate = true } = {}) {
         const pct = Math.max(2, Math.round(c.probability * 100));
         const isCriticalRuleOut = c.ddxSeverity <= 2;
         const matchedPills = c.matchedSignature
-          .map((s) => `<span class="ddx-ev-pill matched">✓ ${getClinicianLabel(s.code)}</span>`)
+          .map((s) => `<span class="ddx-ev-pill matched">✓ ${escapeHtml(getClinicianLabel(s.code))}</span>`)
           .join('');
         const deniedPills = (c.deniedSignature || [])
-          .map((s) => `<span class="ddx-ev-pill denied">✗ Denies ${getClinicianLabel(s.code)}</span>`)
+          .map((s) => `<span class="ddx-ev-pill denied">✗ Denies ${escapeHtml(getClinicianLabel(s.code))}</span>`)
           .join('');
         const missingPills = c.missingSignature
           .slice(0, 3)
           .map(
             (s) =>
-              `<button type="button" class="ddx-ev-pill missing" data-add-missing="${s.code}" title="Click to mark ${getClinicianLabel(s.code)} as Present (+)">+ Ask: ${getClinicianLabel(s.code)}</button>`
+              `<button type="button" class="ddx-ev-pill missing" data-add-missing="${escapeHtml(s.code)}" title="Click to mark ${escapeHtml(getClinicianLabel(s.code))} as Present (+)">+ Ask: ${escapeHtml(getClinicianLabel(s.code))}</button>`
           )
           .join('');
 
@@ -1704,9 +1886,9 @@ function renderClassification(data, { animate = true } = {}) {
             <div class="choice-row-top">
               <div class="choice-rank-title">
                 <span class="choice-rank">#${idx + 1}</span>
-                <span class="choice-name">${c.name}</span>
-                <span class="mono-badge">ICD-10 ${c.icd10}</span>
-                <span class="mono-badge">${c.organSystemLabel}</span>
+                <span class="choice-name">${escapeHtml(c.name)}</span>
+                <span class="mono-badge">ICD-10 ${escapeHtml(c.icd10)}</span>
+                <span class="mono-badge">${escapeHtml(c.organSystemLabel)}</span>
                 ${isCriticalRuleOut ? '<span class="critical-ruleout-badge">CRITICAL RULE-OUT</span>' : ''}
               </div>
               <div class="choice-stats">
@@ -1752,7 +1934,7 @@ function renderClassification(data, { animate = true } = {}) {
         return `
           <div class="ic-bar-row">
             <div class="ic-bar-head">
-              <span><strong>${getClinicianLabel(f.code)}</strong> <small style="color:var(--card-muted);">(${f.code})</small></span>
+              <span><strong>${escapeHtml(getClinicianLabel(f.code))}</strong> <small style="color:var(--card-muted);">(${escapeHtml(f.code)})</small></span>
               <span class="mono-badge">IC ${f.informationContent.toFixed(2)} nats</span>
             </div>
             <div class="ic-bar-track">
@@ -1774,7 +1956,7 @@ function renderClassification(data, { animate = true } = {}) {
         return `
           <div class="ic-bar-row">
             <div class="ic-bar-head">
-              <span><strong>${label}</strong></span>
+              <span><strong>${escapeHtml(label)}</strong></span>
               <span class="mono-badge">${(prob * 100).toFixed(1)}%</span>
             </div>
             <div class="ic-bar-track">
@@ -1937,13 +2119,13 @@ function renderCatalog(filterText = '') {
       (c) => `
       <div class="catalog-item">
         <div style="display:flex; justify-content:space-between; gap:8px; align-items:center;">
-          <strong>${c.name}</strong>
-          <span class="mono-badge">ICD-10 ${c.icd10} · Sev ${c.ddxSeverity}</span>
+          <strong>${escapeHtml(c.name)}</strong>
+          <span class="mono-badge">ICD-10 ${escapeHtml(c.icd10)} · Sev ${escapeHtml(c.ddxSeverity)}</span>
         </div>
-        <div class="mono-label" style="margin:4px 0;">${c.organSystemLabel}</div>
-        <p style="font-size:0.8rem; color:var(--card-muted); margin-bottom:6px;">${c.clinicalPearl}</p>
+        <div class="mono-label" style="margin:4px 0;">${escapeHtml(c.organSystemLabel)}</div>
+        <p style="font-size:0.8rem; color:var(--card-muted); margin-bottom:6px;">${escapeHtml(c.clinicalPearl)}</p>
         <div class="mono-label" style="font-size:0.72rem;">
-          Key Findings: ${c.signatureFindings.slice(0, 3).map((s) => getClinicianLabel(s.code)).join(' · ')}
+          Key Findings: ${c.signatureFindings.slice(0, 3).map((s) => escapeHtml(getClinicianLabel(s.code))).join(' · ')}
         </div>
       </div>
     `
@@ -2064,6 +2246,16 @@ async function initApp() {
   renderCatalog('');
   loadEvalResults();
 
+  if (!getBrowserApiKey() && engineModeSelect && !userInteractedWithEngineMode) {
+    engineModeSelect.value = `openjev:${DEFAULT_OPENJEV_MODEL_ID}`;
+    syncEngineModeUI();
+  }
+
+  const firstPreset = DDXPLUS_KB.featuredPresets?.[0];
+  if (firstPreset) {
+    loadPresetCase(firstPreset, { skipOpenJev: true, isInitialBoot: true });
+  }
+
   try {
     const resp = await fetch('./api/catalog');
     if (resp.ok) {
@@ -2075,18 +2267,11 @@ async function initApp() {
     hasLocalBackend = false;
   }
 
-  // If no server .env key and no browser BYOK key, default to reliable OpenJev model (minicpm5-2b)
-  if (!hasLocalBackend && !getBrowserApiKey() && engineModeSelect) {
-    engineModeSelect.value = `openjev:${DEFAULT_OPENJEV_MODEL_ID}`;
+  if (hasLocalBackend && !getBrowserApiKey() && engineModeSelect && !userInteractedWithEngineMode) {
+    engineModeSelect.value = 'typesafe-cloud';
     syncEngineModeUI();
-  }
-
-  const firstPreset = DDXPLUS_KB.featuredPresets?.[0];
-  if (firstPreset) {
-    loadPresetCase(firstPreset, { skipOpenJev: true, isInitialBoot: true });
-  }
-  if (!hasLocalBackend && !getBrowserApiKey() && isOpenJevSelected()) {
-    triggerOpenJevLoad(DEFAULT_OPENJEV_MODEL_ID);
+  } else if (!hasLocalBackend && !getBrowserApiKey() && isOpenJevSelected()) {
+    triggerOpenJevLoad(getSelectedOpenJevModelId()).catch(() => {});
   }
 }
 

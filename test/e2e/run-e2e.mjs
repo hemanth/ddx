@@ -13,6 +13,7 @@ import { buildTier1Tests } from './tier1-features.mjs';
 import { buildTier2Tests } from './tier2-boundaries.mjs';
 import { buildTier3Tests } from './tier3-pairwise.mjs';
 import { buildTier4Tests } from './tier4-vignettes.mjs';
+import { buildTier5Tests } from './tier5-adversarial.mjs';
 
 const VALID_MODELS = new Set(['qwen3-0.6b', 'minicpm5-2b', 'qwen3.5-4b']);
 
@@ -58,13 +59,26 @@ function writeJsonReport(reportPath, payload) {
 
 function filterTests(allTests, { tierEnv, testIdEnv }) {
   let selected = allTests;
+  let pool = allTests;
   if (tierEnv && tierEnv !== 'all') {
     if (tierEnv === 'contract') {
       selected = selected.filter((t) => t.feature === 'F-E8');
+    } else if (tierEnv === '5') {
+      const tier5 = buildTier5Tests();
+      const seenT5 = new Set();
+      for (const t of tier5) {
+        assert.ok(t.id && typeof t.id === 'string', 'Every Tier 5 test must have an id');
+        assert.ok(!seenT5.has(t.id), `Duplicate Tier 5 test id: ${t.id}`);
+        seenT5.add(t.id);
+        assert.equal(t.tier, 5, `Invalid tier on ${t.id}`);
+        assert.equal(typeof t.run, 'function', `Test ${t.id} missing run()`);
+      }
+      selected = tier5;
+      pool = tier5;
     } else {
       const tierNum = Number(tierEnv);
       if (![1, 2, 3, 4].includes(tierNum)) {
-        throw new Error(`Invalid DDX_TIER="${tierEnv}". Expected all | 1 | 2 | 3 | 4 | contract.`);
+        throw new Error(`Invalid DDX_TIER="${tierEnv}". Expected all | 1 | 2 | 3 | 4 | 5 | contract.`);
       }
       selected = selected.filter((t) => t.tier === tierNum);
     }
@@ -78,7 +92,7 @@ function filterTests(allTests, { tierEnv, testIdEnv }) {
     );
     selected = selected.filter((t) => wanted.has(t.id));
     for (const w of wanted) {
-      if (!allTests.some((t) => t.id === w)) {
+      if (!pool.some((t) => t.id === w)) {
         throw new Error(`Unknown test ID in DDX_TEST_ID: "${w}"`);
       }
     }

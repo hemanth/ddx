@@ -144,9 +144,15 @@ export function buildTier2Tests() {
           sex: 'F',
           narrative: 'discomfort along the right flank and lower dorsal back with persistent hacking'
         });
-        assertSystemOneExtractionEvents(events, 'T2-E1-05');
+        const ext = assertSystemOneExtractionEvents(events, 'T2-E1-05');
         const chart = await readChartBuckets(page);
-        assert.ok(chart.posCount >= 2, `Expected semantic extraction of paraphrased pain + cough, got posCount=${chart.posCount}`);
+        const combined = [
+          ...(ext.present || []).map((p) => `${p.code || ''} ${p.label || ''}`),
+          ...chart.positives.map((p) => `${p.code} ${p.text} ${p.title}`)
+        ].join(' | ');
+        assert.ok(chart.posCount >= 2, `Expected semantic extraction of paraphrased pain + localization/cough, got posCount=${chart.posCount}`);
+        assert.match(combined, /E_53|pain/i, `Expected pain extracted from "discomfort along the right flank and lower dorsal back", got ${combined}`);
+        assert.match(combined, /E_55_@_(?:V_84|V_85|V_170|V_171|V_39|V_40|V_127|V_128)|flank|posterior|back|thoracic|lumbar|E_201|cough/i, `Expected anatomical flank/back localization or cough extracted, got ${combined}`);
         await assertNoRuntimeErrors();
       }
     },
