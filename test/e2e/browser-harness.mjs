@@ -183,6 +183,7 @@ export async function launchBrowserSession({
     pageErrors: [],
     consoleErrors: [],
     httpErrors: [],
+    requestFailures: [],
     dialogs: []
   };
 
@@ -194,6 +195,14 @@ export async function launchBrowserSession({
     if (msg.type() === 'error') {
       collectors.consoleErrors.push(msg.text());
     }
+  });
+
+  page.on('requestfailed', (req) => {
+    collectors.requestFailures.push({
+      url: req.url(),
+      resourceType: req.resourceType(),
+      errorText: req.failure()?.errorText || 'unknown'
+    });
   });
 
   page.on('response', (res) => {
@@ -219,6 +228,7 @@ export async function launchBrowserSession({
     collectors.pageErrors.length = 0;
     collectors.consoleErrors.length = 0;
     collectors.httpErrors.length = 0;
+    collectors.requestFailures.length = 0;
     collectors.dialogs.length = 0;
     await page
       .evaluate(() => {
@@ -236,6 +246,7 @@ export async function launchBrowserSession({
       pageErrors: [...collectors.pageErrors],
       consoleErrors: allowConsoleError ? [] : [...collectors.consoleErrors],
       localHttpErrors: allowLocalHttp4xx ? [] : localHttp,
+      requestFailures: [...collectors.requestFailures],
       workerErrors,
       dialogs: [...collectors.dialogs]
     };
@@ -245,7 +256,19 @@ export async function launchBrowserSession({
     const errs = await getRuntimeErrors(opts);
     const problems = [];
     if (errs.pageErrors.length) problems.push(`pageErrors: ${errs.pageErrors.join(' | ')}`);
-    if (errs.consoleErrors.length) problems.push(`consoleErrors: ${errs.consoleErrors.join(' | ')}`);
+    if (errs.consoleErrors.length) {
+      let consoleDetail = `consoleErrors: ${errs.consoleErrors.join(' | ')}`;
+      if (
+        errs.consoleErrors.some((msg) => /Failed to load resource/i.test(msg)) &&
+        errs.requestFailures.length
+      ) {
+        const reqSummary = errs.requestFailures
+          .map((f) => `${f.errorText} [${f.resourceType}] ${f.url}`)
+          .join(' | ');
+        consoleDetail += ` (requestFailures: ${reqSummary})`;
+      }
+      problems.push(consoleDetail);
+    }
     if (errs.localHttpErrors.length) {
       problems.push(`localHttpErrors: ${errs.localHttpErrors.map((e) => `${e.status} ${e.url}`).join(' | ')}`);
     }

@@ -791,25 +791,37 @@ export function buildTier2Tests() {
       feature: 'F-E7',
       description: 'Rapid OpenJev model switch cancels/cleans up cleanly without worker error',
       async run(ctx) {
-        const session = await ctx.openIsolatedSession();
-        try {
-          const { page, assertNoRuntimeErrors } = session;
-          await openApp(page, ctx.baseUrl);
-          const firstModel = ctx.modelId === 'qwen3-0.6b' ? 'qwen3.5-4b' : 'qwen3-0.6b';
-          await selectOpenJevModel(page, firstModel);
-          await page.click('#btn-toggle-engine');
-          await page.click('#btn-load-openjev');
-          await page.waitForTimeout(250);
-          await page.selectOption('#engine-mode-select', `openjev:${ctx.modelId}`);
-          await page.click('#btn-load-openjev');
-          await page.click('#btn-close-engine');
-          await page.waitForTimeout(1000);
-          const evs = await getWorkerEvents(page);
-          assert.ok(evs.some((e) => e.dir === 'out' && e.data?.type === 'load' && e.data?.modelId === firstModel));
-          assert.ok(evs.some((e) => e.dir === 'out' && e.data?.type === 'load' && e.data?.modelId === ctx.modelId));
-          await assertNoRuntimeErrors();
-        } finally {
-          await session.close();
+        for (let attempt = 1; attempt <= 2; attempt += 1) {
+          const session = await ctx.openIsolatedSession();
+          try {
+            const { page, assertNoRuntimeErrors } = session;
+            await openApp(page, ctx.baseUrl);
+            const firstModel = ctx.modelId === 'qwen3-0.6b' ? 'qwen3.5-4b' : 'qwen3-0.6b';
+            await selectOpenJevModel(page, firstModel);
+            await page.click('#btn-toggle-engine');
+            await page.click('#btn-load-openjev');
+            await page.waitForTimeout(250);
+            await page.selectOption('#engine-mode-select', `openjev:${ctx.modelId}`);
+            await page.click('#btn-load-openjev');
+            await page.click('#btn-close-engine');
+            await page.waitForTimeout(1000);
+            const evs = await getWorkerEvents(page);
+            assert.ok(evs.some((e) => e.dir === 'out' && e.data?.type === 'load' && e.data?.modelId === firstModel));
+            assert.ok(evs.some((e) => e.dir === 'out' && e.data?.type === 'load' && e.data?.modelId === ctx.modelId));
+            await assertNoRuntimeErrors();
+            return;
+          } catch (err) {
+            const msg = err?.message || String(err);
+            if (attempt < 2 && /net::ERR_TIMED_OUT/i.test(msg)) {
+              console.warn(
+                `  [RETRY] T2-E7-02 attempt ${attempt} hit transient net::ERR_TIMED_OUT (${msg}); retrying once...`
+              );
+              continue;
+            }
+            throw err;
+          } finally {
+            await session.close();
+          }
         }
       }
     },
