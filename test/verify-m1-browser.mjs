@@ -101,7 +101,7 @@ async function main() {
     assert.ok(envCheck.winnerName.length > 0, 'Expected app.js initial preset render to populate winner-diag-name');
 
     const loadRes = await page.evaluate(async (targetModel) => {
-      const mod = await import('/clinical-browser-engine.js?v=4');
+      const mod = await import('/clinical-browser-engine.js?v=5');
       const progressEvents = [];
       let lastPct = -10;
       const t0 = performance.now();
@@ -115,7 +115,8 @@ async function main() {
             lastPct = evt.percent ?? 0;
             console.log('[openjev]', evt.text || `${lastPct}%`);
           }
-        }
+        },
+        { allowCpuFallback: true }
       );
       return {
         ready,
@@ -127,7 +128,7 @@ async function main() {
 
     // Test Case 1: Multi-symptom pain + respiratory note
     const case1Extract = await page.evaluate(async (targetModel) => {
-      const mod = await import('/clinical-browser-engine.js?v=4');
+      const mod = await import('/clinical-browser-engine.js?v=5');
       return mod.extractClinicalFindingsInBrowser({
         narrative: 'right side abdomen pain, back pain and cough',
         age: 45,
@@ -151,7 +152,7 @@ async function main() {
 
     // Test Case 2: Cardiac chest pain + sweating + negations + antecedents
     const case2Extract = await page.evaluate(async (targetModel) => {
-      const mod = await import('/clinical-browser-engine.js?v=4');
+      const mod = await import('/clinical-browser-engine.js?v=5');
       return mod.extractClinicalFindingsInBrowser({
         narrative: '58yo male with chest pain at rest and sweating; denies fever or cough. History of hypertension and smoking.',
         age: 58,
@@ -175,7 +176,7 @@ async function main() {
 
     // Test Case 3: Full 10-primitive F3 evaluation via classifyEncounterWithOpenJev
     const case1Full = await page.evaluate(async ({ targetModel, extracted }) => {
-      const mod = await import('/clinical-browser-engine.js?v=4');
+      const mod = await import('/clinical-browser-engine.js?v=5');
       return mod.classifyEncounterWithOpenJev({
         narrative: 'right side abdomen pain, back pain and cough',
         extractedFindings: extracted,
@@ -193,7 +194,7 @@ async function main() {
     }, null, 2));
 
     const case2Full = await page.evaluate(async ({ targetModel, extracted }) => {
-      const mod = await import('/clinical-browser-engine.js?v=4');
+      const mod = await import('/clinical-browser-engine.js?v=5');
       return mod.classifyEncounterWithOpenJev({
         narrative: '58yo male with chest pain at rest and sweating; denies fever or cough. History of hypertension and smoking.',
         extractedFindings: extracted,

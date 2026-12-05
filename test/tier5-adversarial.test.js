@@ -11,9 +11,17 @@ import {
 } from '../public/symptom-matcher.js';
 import {
   classifyInBrowserQmr,
-  mergeOpenJevEvaluation
+  mergeOpenJevEvaluation,
+  loadOpenJevModel,
+  extractClinicalFindingsInBrowser,
+  getLoadedOpenJevModelId,
+  isOpenJevWorkerActive,
+  resetOpenJevWorker
 } from '../public/clinical-browser-engine.js';
 import {
+  OPENJEV_MODELS,
+  OPENJEV_WLLAMA_DEFAULTS,
+  getWllamaLoadOptions,
   normalizePatientAge,
   dedupeRepeatedSentences,
   boundNoteForContext,
@@ -356,5 +364,179 @@ test('T5-U09 (G-05): POST /api/classify & server.mjs strict HTTP 400 validation 
     assert.equal(oversizedStatus, 413, `Expected 413 on >4MB payload, got ${oversizedStatus}`);
   } finally {
     await new Promise((resolve) => srv.close(resolve));
+  }
+});
+
+test('T5-U10 (G-24, G-25): Wllama memory-tuned defaults & worker crash/messageerror/WllamaRuntimeError recovery', async () => {
+  // 1. G-24 safe memory defaults
+  assert.ok(OPENJEV_WLLAMA_DEFAULTS.parallelDownloads <= 2, `Expected parallelDownloads <= 2, got ${OPENJEV_WLLAMA_DEFAULTS.parallelDownloads}`);
+  assert.ok(OPENJEV_WLLAMA_DEFAULTS.n_ctx <= 2048, `Expected n_ctx <= 2048, got ${OPENJEV_WLLAMA_DEFAULTS.n_ctx}`);
+  assert.ok(OPENJEV_WLLAMA_DEFAULTS.n_batch <= 256, `Expected n_batch <= 256, got ${OPENJEV_WLLAMA_DEFAULTS.n_batch}`);
+  assert.ok(OPENJEV_WLLAMA_DEFAULTS.n_ubatch <= 256, `Expected n_ubatch <= 256, got ${OPENJEV_WLLAMA_DEFAULTS.n_ubatch}`);
+  assert.equal(OPENJEV_WLLAMA_DEFAULTS.cache_type_k, 'q8_0');
+  assert.equal(OPENJEV_WLLAMA_DEFAULTS.cache_type_v, 'q8_0');
+
+  const gpuOpts = getWllamaLoadOptions('minicpm5-2b', { hasWebGPU: true, hardwareConcurrency: 10 });
+  assert.equal(gpuOpts.n_ctx, 2048);
+  assert.equal(gpuOpts.n_batch, 256);
+  assert.equal(gpuOpts.n_ubatch, 256);
+  assert.equal(gpuOpts.cache_type_k, 'q8_0');
+  assert.equal(gpuOpts.cache_type_v, 'q8_0');
+  assert.equal(gpuOpts.n_threads, 2);
+  assert.equal(gpuOpts.n_gpu_layers, 999);
+
+  const cpuOpts = getWllamaLoadOptions('qwen3-0.6b', { hasWebGPU: false, hardwareConcurrency: 16 });
+  assert.ok(cpuOpts.n_threads <= 4 && cpuOpts.n_threads >= 1);
+  assert.equal(cpuOpts.n_gpu_layers, 0);
+
+  assert.equal(OPENJEV_MODELS['minicpm5-2b'].requiresWebGPU, true);
+  assert.equal(OPENJEV_MODELS['qwen3.5-4b'].requiresWebGPU, true);
+  assert.equal(OPENJEV_MODELS['qwen3-0.6b'].requiresWebGPU, false);
+
+  // 2. G-25 worker crash, messageerror, and fatal WllamaRuntimeError recovery
+  function makeMockWorkerFactory(plan) {
+    let spawnCount = 0;
+    const workers = [];
+    const factory = () => {
+      spawnCount += 1;
+      const idx = spawnCount;
+      const listeners = { message: [], error: [], messageerror: [] };
+      const w = {
+        idx,
+        terminated: false,
+        addEventListener(type, fn) {
+          listeners[type]?.push(fn);
+        },
+        terminate() {
+          w.terminated = true;
+        },
+        postMessage(msg) {
+          const behavior = plan(idx, msg);
+          setTimeout(() => {
+            if (w.terminated) return;
+            if (behavior?.emitError) {
+              for (const fn of listeners.error) fn({ message: behavior.emitError });
+            } else if (behavior?.emitMessageError) {
+              for (const fn of listeners.messageerror) fn({});
+            } else if (behavior?.reply) {
+              for (const fn of listeners.message) fn({ data: behavior.reply });
+            }
+          }, 5);
+        }
+      };
+      workers.push(w);
+      return w;
+    };
+    return { factory, getSpawnCount: () => spawnCount, workers };
+  }
+
+  resetOpenJevWorker();
+  try {
+    // Case A: worker 'error' during load -> terminates, resets, retry spawns fresh worker #2
+    const caseA = makeMockWorkerFactory((idx, msg) => {
+      if (idx === 1 && msg.type === 'load') return { emitError: 'Simulated renderer OOM crash' };
+      if (msg.type === 'load') return { reply: { type: 'ready', modelId: msg.modelId, warmupMs: 1 } };
+      return { reply: { type: 'extract_result', requestId: msg.requestId, modelId: 'minicpm5-2b', present: [], absent: [], antecedents: [] } };
+    });
+
+    await assert.rejects(
+      () => loadOpenJevModel('minicpm5-2b', null, { workerFactory: caseA.factory }),
+      /Simulated renderer OOM crash/
+    );
+    assert.equal(caseA.workers[0].terminated, true);
+    assert.equal(getLoadedOpenJevModelId(), null);
+    assert.equal(isOpenJevWorkerActive(), false);
+
+    const recoveredA = await loadOpenJevModel('minicpm5-2b', null, { workerFactory: caseA.factory });
+    assert.equal(recoveredA.modelId, 'minicpm5-2b');
+    assert.equal(caseA.getSpawnCount(), 2);
+    assert.equal(getLoadedOpenJevModelId(), 'minicpm5-2b');
+
+    // Case B: 'messageerror' during extract_findings -> terminates & resets, retry spawns fresh worker
+    resetOpenJevWorker();
+    const caseB = makeMockWorkerFactory((idx, msg) => {
+      if (msg.type === 'load') return { reply: { type: 'ready', modelId: msg.modelId, warmupMs: 1 } };
+      if (idx === 1 && msg.type === 'extract_findings') return { emitMessageError: true };
+      return {
+        reply: {
+          type: 'extract_result',
+          requestId: msg.requestId,
+          modelId: 'minicpm5-2b',
+          present: [{ code: 'E_201', baseCode: 'E_201', label: 'Cough', span: 'cough', confidence: 0.9, source: 'system_one' }],
+          absent: [],
+          antecedents: []
+        }
+      };
+    });
+
+    await assert.rejects(
+      () =>
+        extractClinicalFindingsInBrowser({
+          narrative: 'cough',
+          modelId: 'minicpm5-2b',
+          workerFactory: caseB.factory
+        }),
+      /deserialization error/
+    );
+    assert.equal(caseB.workers[0].terminated, true);
+    assert.equal(getLoadedOpenJevModelId(), null);
+    assert.equal(isOpenJevWorkerActive(), false);
+
+    const recoveredB = await extractClinicalFindingsInBrowser({
+      narrative: 'cough',
+      modelId: 'minicpm5-2b',
+      workerFactory: caseB.factory
+    });
+    assert.equal(caseB.getSpawnCount(), 2);
+    assert.ok(recoveredB.presentCodes.includes('E_201'));
+
+    // Case C: { type: 'error', fatal: true } (WllamaRuntimeError) -> terminates & clears loadedModelId
+    resetOpenJevWorker();
+    const caseC = makeMockWorkerFactory((idx, msg) => {
+      if (msg.type === 'load') return { reply: { type: 'ready', modelId: msg.modelId, warmupMs: 1 } };
+      if (idx === 1 && msg.type === 'extract_findings') {
+        return {
+          reply: {
+            type: 'error',
+            requestId: msg.requestId,
+            fatal: true,
+            message: 'WllamaRuntimeError: Aborted(OOM)'
+          }
+        };
+      }
+      return {
+        reply: {
+          type: 'extract_result',
+          requestId: msg.requestId,
+          modelId: 'minicpm5-2b',
+          present: [{ code: 'E_91', baseCode: 'E_91', label: 'Fever', span: 'fever', confidence: 0.9, source: 'system_one' }],
+          absent: [],
+          antecedents: []
+        }
+      };
+    });
+
+    await assert.rejects(
+      () =>
+        extractClinicalFindingsInBrowser({
+          narrative: 'fever',
+          modelId: 'minicpm5-2b',
+          workerFactory: caseC.factory
+        }),
+      /WllamaRuntimeError/
+    );
+    assert.equal(caseC.workers[0].terminated, true);
+    assert.equal(getLoadedOpenJevModelId(), null);
+    assert.equal(isOpenJevWorkerActive(), false);
+
+    const recoveredC = await extractClinicalFindingsInBrowser({
+      narrative: 'fever',
+      modelId: 'minicpm5-2b',
+      workerFactory: caseC.factory
+    });
+    assert.equal(caseC.getSpawnCount(), 2);
+    assert.ok(recoveredC.presentCodes.includes('E_91'));
+  } finally {
+    resetOpenJevWorker();
   }
 });

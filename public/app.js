@@ -56,11 +56,52 @@ const checkedOrderState = new Map(); // orderText -> boolean
 let openjevLoadingModelId = null;
 let openjevQueueRunning = false;
 let openjevQueuedTask = null;
+let openjevLastError = null;
+let openjevReleasedForActiveTab = false;
+let suppressNarrativeFocusAutoLoad = false;
 let encounterRunSeq = 0;
 let lastExtractedSignature = null;
 let lastExtractedFindings = null;
 let encounterIsInitialBootPreset = false;
 let userInteractedWithEngineMode = false;
+
+const OPENJEV_TAB_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `tab-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+const openjevLifecycleChannel =
+  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('ddx-openjev-lifecycle') : null;
+
+function getDeviceMemoryGb() {
+  if (typeof navigator === 'undefined') return null;
+  const mem = Number(navigator.deviceMemory);
+  return Number.isFinite(mem) && mem > 0 ? mem : null;
+}
+
+function getPreferredDefaultOpenJevModelId() {
+  const memGb = getDeviceMemoryGb();
+  return memGb !== null && memGb < 4 ? 'qwen3-0.6b' : DEFAULT_OPENJEV_MODEL_ID;
+}
+
+function getOpenJevModelShortLabel(modelId) {
+  if (modelId === 'qwen3.5-4b') return 'Qwen3.5-4B (3.01 GB)';
+  if (modelId === 'qwen3-0.6b') return 'Qwen3-0.6B (639 MB)';
+  return 'MiniCPM5-2B (1.56 GB)';
+}
+
+function broadcastOpenJevClaim(modelId) {
+  if (!openjevLifecycleChannel || !modelId) return;
+  try {
+    openjevLifecycleChannel.postMessage({
+      type: 'openjev_claiming_gpu',
+      tabId: OPENJEV_TAB_ID,
+      modelId,
+      ts: Date.now()
+    });
+  } catch {
+    // ignore BroadcastChannel errors
+  }
+}
 
 const presetPillsEl = document.getElementById('preset-pills');
 const activeCaseBadge = document.getElementById('active-case-id-badge');
@@ -166,20 +207,70 @@ try {
 }
 updateApiKeyBadge();
 
+function setOpenJevStandbyStatus({ releasedForActiveTab = false } = {}) {
+  if (!isOpenJevSelected()) return;
+  const mid = getSelectedOpenJevModelId();
+  if (getLoadedOpenJevModelId() === mid || openjevLoadingModelId === mid) return;
+  const label = getOpenJevModelShortLabel(mid);
+  const memGb = getDeviceMemoryGb();
+  const lowRamPrefix =
+    memGb !== null && memGb < 4
+      ? mid === 'qwen3-0.6b'
+        ? `Low RAM (${memGb} GB < 4 GB detected) · `
+        : `Low RAM warning (${memGb} GB < 4 GB; Qwen3-0.6B recommended) · `
+      : '';
+
+  const headerStatusEl = document.getElementById('engine-status-text');
+  if (releasedForActiveTab) {
+    openjevReleasedForActiveTab = true;
+    if (openjevStatusText) {
+      openjevStatusText.textContent = 'GPU memory released for active tab · Submit HPI or click Load to resume';
+    }
+    if (nlpStatusBadge) {
+      nlpStatusBadge.textContent = `${mid.toUpperCase()} Standby · GPU memory released for active tab`;
+    }
+    if (headerStatusEl) {
+      headerStatusEl.textContent = `OPENJEV ${mid.toUpperCase()} · STANDBY`;
+    }
+  } else if (!openjevLastError && !openjevReleasedForActiveTab) {
+    if (openjevStatusText) {
+      openjevStatusText.textContent = `${lowRamPrefix}${label} Standby · Auto-loads on HPI focus/submit or Load click`;
+    }
+    if (nlpStatusBadge && !openjevQueuedTask) {
+      nlpStatusBadge.textContent = `${mid.toUpperCase()} Standby · Auto-loads on HPI focus/submit`;
+    }
+    if (headerStatusEl && !currentClassification?.engine?.liveApi) {
+      headerStatusEl.textContent = `OPENJEV ${mid.toUpperCase()} · STANDBY`;
+    }
+  }
+  if (loadOpenjevLabel) {
+    loadOpenjevLabel.textContent = openjevLastError
+      ? `Retry Load ${mid.toUpperCase()}`
+      : `Load & Run ${mid.toUpperCase()} In-Browser`;
+  }
+}
+
 function syncEngineModeUI() {
   const openJev = isOpenJevSelected();
   if (btnModeCloud) btnModeCloud.classList.toggle('active', !openJev);
   if (btnModeOpenjev) btnModeOpenjev.classList.toggle('active', openJev);
   if (byokKeyGroup) byokKeyGroup.style.display = openJev ? 'none' : 'flex';
   if (openjevControls) openjevControls.style.display = openJev ? 'flex' : 'none';
-  if (openJev && loadOpenjevLabel) {
+  if (openJev) {
     const mid = getSelectedOpenJevModelId();
-    if (getLoadedOpenJevModelId() === mid) {
-      loadOpenjevLabel.textContent = `${mid.toUpperCase()} Ready`;
-    } else if (openjevLoadingModelId === mid) {
-      loadOpenjevLabel.textContent = `Loading ${mid.toUpperCase()}...`;
-    } else {
-      loadOpenjevLabel.textContent = `Load & Run ${mid.toUpperCase()} In-Browser`;
+    if (loadOpenjevLabel) {
+      if (getLoadedOpenJevModelId() === mid) {
+        loadOpenjevLabel.textContent = `${mid.toUpperCase()} Ready`;
+      } else if (openjevLoadingModelId === mid) {
+        loadOpenjevLabel.textContent = `Loading ${mid.toUpperCase()}...`;
+      } else if (openjevLastError) {
+        loadOpenjevLabel.textContent = `Retry Load ${mid.toUpperCase()}`;
+      } else {
+        loadOpenjevLabel.textContent = `Load & Run ${mid.toUpperCase()} In-Browser`;
+      }
+    }
+    if (!getLoadedOpenJevModelId() && openjevLoadingModelId !== mid && !openjevLastError) {
+      setOpenJevStandbyStatus({ releasedForActiveTab: openjevReleasedForActiveTab });
     }
   }
   if (!openJev) {
@@ -197,7 +288,7 @@ function syncEngineModeUI() {
     }
     if (
       nlpStatusBadge &&
-      /Extracting|Queued · Loading/i.test(nlpStatusBadge.textContent || '') &&
+      /Extracting|Queued · Loading|Standby/i.test(nlpStatusBadge.textContent || '') &&
       currentClassification
     ) {
       updateNlpBadgeFromClassification(currentClassification);
@@ -207,6 +298,8 @@ function syncEngineModeUI() {
 
 btnModeCloud?.addEventListener('click', () => {
   userInteractedWithEngineMode = true;
+  openjevLastError = null;
+  openjevReleasedForActiveTab = false;
   const wasOpenJev = isOpenJevSelected();
   if (engineModeSelect) engineModeSelect.value = 'typesafe-cloud';
   if (wasOpenJev) {
@@ -226,8 +319,10 @@ btnModeCloud?.addEventListener('click', () => {
 
 btnModeOpenjev?.addEventListener('click', () => {
   userInteractedWithEngineMode = true;
+  openjevLastError = null;
+  openjevReleasedForActiveTab = false;
   if (engineModeSelect && !isOpenJevSelected()) {
-    engineModeSelect.value = `openjev:${DEFAULT_OPENJEV_MODEL_ID}`;
+    engineModeSelect.value = `openjev:${getPreferredDefaultOpenJevModelId()}`;
     encounterRunSeq += 1;
   }
   syncEngineModeUI();
@@ -235,17 +330,25 @@ btnModeOpenjev?.addEventListener('click', () => {
 
 engineModeSelect?.addEventListener('change', () => {
   userInteractedWithEngineMode = true;
+  openjevLastError = null;
+  openjevReleasedForActiveTab = false;
   encounterRunSeq += 1;
   openjevQueuedTask = null;
   if (chartOpenJevTimer) {
     clearTimeout(chartOpenJevTimer);
     chartOpenJevTimer = null;
   }
-  if (openjevLoadingModelId && (!isOpenJevSelected() || openjevLoadingModelId !== getSelectedOpenJevModelId())) {
+  if (
+    (openjevLoadingModelId && (!isOpenJevSelected() || openjevLoadingModelId !== getSelectedOpenJevModelId())) ||
+    (getLoadedOpenJevModelId() && (!isOpenJevSelected() || getLoadedOpenJevModelId() !== getSelectedOpenJevModelId()))
+  ) {
     resetOpenJevWorker();
     openjevLoadingModelId = null;
   }
   syncEngineModeUI();
+  if (isOpenJevSelected() && !hasLocalBackend && !getBrowserApiKey()) {
+    triggerOpenJevLoad(getSelectedOpenJevModelId(), { supersede: true }).catch(() => {});
+  }
 });
 
 btnToggleKeyVis?.addEventListener('click', () => {
@@ -277,8 +380,14 @@ btnClearApiKey?.addEventListener('click', () => {
   updateApiKeyBadge();
 });
 
-async function triggerOpenJevLoad(modelId = getSelectedOpenJevModelId(), { supersede = false } = {}) {
+async function triggerOpenJevLoad(
+  modelId = getSelectedOpenJevModelId(),
+  { supersede = false, noAutoFallback = false } = {}
+) {
   if (getLoadedOpenJevModelId() === modelId) {
+    openjevLastError = null;
+    openjevReleasedForActiveTab = false;
+    broadcastOpenJevClaim(modelId);
     syncEngineModeUI();
     return { modelId, cached: true, warmupMs: 0 };
   }
@@ -294,10 +403,14 @@ async function triggerOpenJevLoad(modelId = getSelectedOpenJevModelId(), { super
     }
   }
 
+  openjevLastError = null;
+  openjevReleasedForActiveTab = false;
   openjevLoadingModelId = modelId;
+  broadcastOpenJevClaim(modelId);
+
   const headerStatusEl = document.getElementById('engine-status-text');
   if (openjevStatusText) openjevStatusText.textContent = `Initializing ${modelId.toUpperCase()} in WebAssembly...`;
-  if (loadOpenjevLabel) loadOpenjevLabel.textContent = 'Loading...';
+  if (loadOpenjevLabel) loadOpenjevLabel.textContent = `Loading ${modelId.toUpperCase()}...`;
   if (headerStatusEl && isOpenJevSelected()) {
     headerStatusEl.textContent = `OPENJEV · LOADING ${modelId.toUpperCase()}`;
   }
@@ -333,15 +446,32 @@ async function triggerOpenJevLoad(modelId = getSelectedOpenJevModelId(), { super
     if (err?.superseded || /superseded/i.test(err?.message || '')) {
       return null;
     }
-    if (openjevStatusText) openjevStatusText.textContent = `OpenJev Error: ${err?.message || err}`;
-    if (loadOpenjevLabel) loadOpenjevLabel.textContent = 'Retry Load Model';
+    resetOpenJevWorker();
+
+    if (err?.webgpuUnavailable && modelId !== 'qwen3-0.6b' && !noAutoFallback) {
+      if (engineModeSelect) engineModeSelect.value = 'openjev:qwen3-0.6b';
+      syncEngineModeUI();
+      if (openjevStatusText) {
+        openjevStatusText.textContent = `WebGPU unavailable for ${modelId.toUpperCase()} · Auto-falling back to Qwen3-0.6B (639 MB)...`;
+      }
+      if (nlpStatusBadge) {
+        nlpStatusBadge.textContent = `WebGPU Unavailable · Falling back to Qwen3-0.6B...`;
+      }
+      return triggerOpenJevLoad('qwen3-0.6b', { supersede: true, noAutoFallback: true });
+    }
+
+    openjevLastError = err?.message || String(err);
+    if (openjevStatusText) {
+      openjevStatusText.textContent = `OpenJev Error (${modelId.toUpperCase()}): ${openjevLastError} · QMR-DT Active · Retry or switch to Qwen3-0.6B`;
+    }
+    if (loadOpenjevLabel) loadOpenjevLabel.textContent = `Retry Load ${modelId.toUpperCase()}`;
     if (headerStatusEl && isOpenJevSelected()) {
       headerStatusEl.textContent = `OPENJEV LOAD FAILED · QMR-DT ACTIVE`;
     }
     if (nlpStatusBadge && isOpenJevSelected()) {
       nlpStatusBadge.textContent = `OpenJev Load Failed (${modelId.toUpperCase()}) · QMR-DT Active`;
     }
-    if (runBtnLabel && !openjevQueuedTask && isOpenJevSelected()) {
+    if (runBtnLabel && isOpenJevSelected()) {
       runBtnLabel.textContent = 'Update Differential & Triage';
     }
     return null;
@@ -997,14 +1127,35 @@ function resetBlankPatient() {
   runCurrentEncounter();
 }
 
+function maybeTriggerIntentOpenJevLoad() {
+  if (hasLocalBackend || getBrowserApiKey() || !isOpenJevSelected()) return;
+  if (openjevLastError) return;
+  const mid = getSelectedOpenJevModelId();
+  if (getLoadedOpenJevModelId() === mid || openjevLoadingModelId === mid) return;
+  triggerOpenJevLoad(mid).catch(() => {});
+}
+
 btnClearEvidences?.addEventListener('click', resetBlankPatient);
 btnNewPatient?.addEventListener('click', () => {
   resetBlankPatient();
-  narrativeInput?.focus();
+  suppressNarrativeFocusAutoLoad = true;
+  try {
+    narrativeInput?.focus();
+  } finally {
+    suppressNarrativeFocusAutoLoad = false;
+  }
+});
+
+// Intent-triggered lazy OpenJev warm-up on HPI focus / input
+narrativeInput?.addEventListener('focus', () => {
+  if (!suppressNarrativeFocusAutoLoad) {
+    maybeTriggerIntentOpenJevLoad();
+  }
 });
 
 // Live debounced HPI narrative typing -> real-time clinical update
 narrativeInput?.addEventListener('input', () => {
+  maybeTriggerIntentOpenJevLoad();
   if (chartOpenJevTimer) {
     clearTimeout(chartOpenJevTimer);
     chartOpenJevTimer = null;
@@ -1229,6 +1380,19 @@ function updateNlpBadgeFromClassification(data) {
     if (hasApiError && !isOpenJevSelected()) {
       const errLabel = extErr || `API Fallback (${fallbackMatch?.[1] || 'Error'})`;
       nlpStatusBadge.textContent = `API Warning (${errLabel}) · ${baseText}`;
+    } else if (
+      isOpenJevSelected() &&
+      !getLoadedOpenJevModelId() &&
+      !openjevLoadingModelId &&
+      !openjevQueuedTask
+    ) {
+      if (openjevLastError) {
+        nlpStatusBadge.textContent = `OpenJev Error (${getSelectedOpenJevModelId().toUpperCase()}) · QMR-DT Active`;
+      } else if (openjevReleasedForActiveTab) {
+        nlpStatusBadge.textContent = `${getSelectedOpenJevModelId().toUpperCase()} Standby · GPU memory released for active tab`;
+      } else {
+        nlpStatusBadge.textContent = `${getSelectedOpenJevModelId().toUpperCase()} Standby · Auto-loads on HPI focus/submit (${posCnt} + / ${negCnt} −)`;
+      }
     } else {
       nlpStatusBadge.textContent = baseText;
     }
@@ -1249,6 +1413,10 @@ async function drainOpenJevQueue() {
         continue;
       }
 
+      openjevLastError = null;
+      openjevReleasedForActiveTab = false;
+      broadcastOpenJevClaim(targetModelId);
+
       if (!loadedBefore) {
         if (nlpStatusBadge) {
           nlpStatusBadge.textContent = `Queued · Loading ${targetModelId.toUpperCase()}...`;
@@ -1257,30 +1425,31 @@ async function drainOpenJevQueue() {
         await triggerOpenJevLoad(targetModelId, { supersede: true });
       }
 
+      const activeModelId = getSelectedOpenJevModelId();
       if (
         (openjevQueuedTask && openjevQueuedTask.seq >= task.seq) ||
         task.seq !== encounterRunSeq ||
-        getLoadedOpenJevModelId() !== targetModelId ||
+        getLoadedOpenJevModelId() !== activeModelId ||
         !isOpenJevSelected()
       ) {
         continue;
       }
 
       if (task.needsExtract && task.narrative) {
-        if (nlpStatusBadge) nlpStatusBadge.textContent = `System One Extracting (${targetModelId})...`;
+        if (nlpStatusBadge) nlpStatusBadge.textContent = `System One Extracting (${activeModelId})...`;
         if (runBtnLabel) runBtnLabel.textContent = 'Analyzing HPI (System One)...';
 
         const extracted = await extractClinicalFindingsInBrowser({
           narrative: task.narrative,
           age: task.age,
           sex: task.sex,
-          modelId: targetModelId
+          modelId: activeModelId
         });
 
         if (
           task.seq !== encounterRunSeq ||
           (openjevQueuedTask && openjevQueuedTask.seq >= task.seq) ||
-          getLoadedOpenJevModelId() !== targetModelId ||
+          getLoadedOpenJevModelId() !== activeModelId ||
           !isOpenJevSelected()
         ) {
           continue;
@@ -1294,7 +1463,7 @@ async function drainOpenJevQueue() {
       if (
         task.seq !== encounterRunSeq ||
         (openjevQueuedTask && openjevQueuedTask.seq >= task.seq) ||
-        getLoadedOpenJevModelId() !== targetModelId ||
+        getLoadedOpenJevModelId() !== activeModelId ||
         !isOpenJevSelected()
       ) {
         continue;
@@ -1316,13 +1485,13 @@ async function drainOpenJevQueue() {
       currentClassification = baseData;
       renderClassification(baseData, { animate: false });
 
-      await applyOpenJevToClassification(baseData, targetModelId, task.seq);
+      await applyOpenJevToClassification(baseData, activeModelId, task.seq);
 
       if (
         task.seq === encounterRunSeq &&
         !openjevQueuedTask &&
         isOpenJevSelected() &&
-        getLoadedOpenJevModelId() === targetModelId
+        getLoadedOpenJevModelId() === activeModelId
       ) {
         if (runBtnLabel) runBtnLabel.textContent = 'Update Differential & Triage';
         updateNlpBadgeFromClassification(currentClassification);
@@ -1331,7 +1500,24 @@ async function drainOpenJevQueue() {
   } catch (err) {
     if (isOpenJevSelected()) {
       if (!err?.superseded && !/superseded/i.test(err?.message || '')) {
-        if (nlpStatusBadge) nlpStatusBadge.textContent = `System One Error: ${err?.message || err}`;
+        resetOpenJevWorker();
+        openjevQueuedTask = null;
+        openjevLoadingModelId = null;
+        openjevLastError = err?.message || String(err);
+        const mid = getSelectedOpenJevModelId();
+        if (nlpStatusBadge) {
+          nlpStatusBadge.textContent = `OpenJev Error (${mid.toUpperCase()}) · QMR-DT Active · Retry or switch to Qwen3-0.6B`;
+        }
+        if (openjevStatusText) {
+          openjevStatusText.textContent = `OpenJev Error: ${openjevLastError} · QMR-DT Active · Retry or switch to Qwen3-0.6B`;
+        }
+        if (loadOpenjevLabel) {
+          loadOpenjevLabel.textContent = `Retry Load ${mid.toUpperCase()}`;
+        }
+        const headerStatusEl = document.getElementById('engine-status-text');
+        if (headerStatusEl) {
+          headerStatusEl.textContent = 'OPENJEV ERROR · QMR-DT ACTIVE';
+        }
       }
       if (runBtnLabel && !openjevQueuedTask) runBtnLabel.textContent = 'Update Differential & Triage';
     }
@@ -2241,13 +2427,89 @@ async function loadEvalResults() {
   }
 }
 
+function teardownOpenJevOnPageHide() {
+  encounterRunSeq += 1;
+  openjevQueuedTask = null;
+  openjevLoadingModelId = null;
+  if (narrativeDebounceTimer) {
+    clearTimeout(narrativeDebounceTimer);
+    narrativeDebounceTimer = null;
+  }
+  if (chartOpenJevTimer) {
+    clearTimeout(chartOpenJevTimer);
+    chartOpenJevTimer = null;
+  }
+  if (pendingDemographicTimer) {
+    clearTimeout(pendingDemographicTimer);
+    pendingDemographicTimer = null;
+  }
+  resetOpenJevWorker();
+  setOpenJevStandbyStatus();
+}
+
+function setupOpenJevLifecycleCoordination() {
+  window.addEventListener('pagehide', teardownOpenJevOnPageHide);
+  window.addEventListener('beforeunload', teardownOpenJevOnPageHide);
+  window.addEventListener('pageshow', (event) => {
+    if (event?.persisted) {
+      setOpenJevStandbyStatus();
+    }
+  });
+
+  if (openjevLifecycleChannel) {
+    openjevLifecycleChannel.addEventListener('message', ({ data }) => {
+      if (!data || typeof data !== 'object' || data.tabId === OPENJEV_TAB_ID) return;
+      const heldModel = getLoadedOpenJevModelId() || openjevLoadingModelId;
+      if (data.type === 'openjev_claiming_gpu' && heldModel) {
+        if (document.hidden) {
+          encounterRunSeq += 1;
+          openjevQueuedTask = null;
+          openjevLoadingModelId = null;
+          openjevLastError = null;
+          resetOpenJevWorker();
+          setOpenJevStandbyStatus({ releasedForActiveTab: true });
+        } else {
+          try {
+            openjevLifecycleChannel.postMessage({
+              type: 'openjev_active_in_tab',
+              tabId: OPENJEV_TAB_ID,
+              modelId: heldModel
+            });
+          } catch {
+            // ignore
+          }
+          if (openjevStatusText && (heldModel !== 'qwen3-0.6b' || data.modelId !== 'qwen3-0.6b')) {
+            openjevStatusText.textContent = `Multi-tab GPU contention (${data.modelId} active in another tab) · Close unused tabs or switch to Qwen3-0.6B if slow.`;
+          }
+        }
+      } else if (data.type === 'openjev_active_in_tab' && !document.hidden && heldModel) {
+        if (openjevStatusText && (heldModel !== 'qwen3-0.6b' || data.modelId !== 'qwen3-0.6b')) {
+          openjevStatusText.textContent = `Multi-tab GPU contention (${data.modelId} active in another tab) · Close unused tabs or switch to Qwen3-0.6B if slow.`;
+        }
+      }
+    });
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      const heldModel = getLoadedOpenJevModelId();
+      if (heldModel) {
+        broadcastOpenJevClaim(heldModel);
+      } else if (openjevReleasedForActiveTab) {
+        setOpenJevStandbyStatus({ releasedForActiveTab: true });
+      }
+    }
+  });
+}
+
 async function initApp() {
+  setupOpenJevLifecycleCoordination();
   initPresetPills();
   renderCatalog('');
   loadEvalResults();
 
   if (!getBrowserApiKey() && engineModeSelect && !userInteractedWithEngineMode) {
-    engineModeSelect.value = `openjev:${DEFAULT_OPENJEV_MODEL_ID}`;
+    engineModeSelect.value = `openjev:${getPreferredDefaultOpenJevModelId()}`;
     syncEngineModeUI();
   }
 
@@ -2270,8 +2532,11 @@ async function initApp() {
   if (hasLocalBackend && !getBrowserApiKey() && engineModeSelect && !userInteractedWithEngineMode) {
     engineModeSelect.value = 'typesafe-cloud';
     syncEngineModeUI();
+    if (currentClassification) {
+      updateNlpBadgeFromClassification(currentClassification);
+    }
   } else if (!hasLocalBackend && !getBrowserApiKey() && isOpenJevSelected()) {
-    triggerOpenJevLoad(getSelectedOpenJevModelId()).catch(() => {});
+    setOpenJevStandbyStatus();
   }
 }
 

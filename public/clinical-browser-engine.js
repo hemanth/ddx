@@ -297,6 +297,39 @@ function defaultWorkerUrl() {
   return new URL('./openjev-worker.js?v=5', import.meta.url).href;
 }
 
+function isFatalErrorPayload(data) {
+  if (!data) return false;
+  if (data.fatal === true) return true;
+  const msg = String(data.message || '');
+  return /WllamaRuntimeError|RuntimeError|wllama has crashed|device\.lost|device lost|out of memory|OOM|\babort(?:ed)?\b|WebAssembly\.Memory|Cannot allocate/i.test(
+    msg
+  );
+}
+
+function terminateAndRejectWorker(err, { isSuperseded = false } = {}) {
+  if (workerInstance && typeof workerInstance.terminate === 'function') {
+    try {
+      workerInstance.terminate();
+    } catch {
+      // ignore worker termination errors
+    }
+  }
+  workerInstance = null;
+  workerLoadedModelId = null;
+  if (isSuperseded && err && typeof err === 'object') {
+    err.superseded = true;
+  }
+  if (pendingLoad) {
+    const active = pendingLoad;
+    pendingLoad = null;
+    active.reject?.(err);
+  }
+  for (const [reqId, entry] of pendingRequests.entries()) {
+    pendingRequests.delete(reqId);
+    entry.reject?.(err);
+  }
+}
+
 function ensureWorker(workerFactory = null) {
   if (workerInstance) return workerInstance;
   if (typeof Worker === 'undefined' && typeof workerFactory !== 'function') {
@@ -331,7 +364,23 @@ function ensureWorker(workerFactory = null) {
     }
     if (data.type === 'error') {
       const err = new Error(data.message || 'OpenJev worker error');
+      const fatal = isFatalErrorPayload(data);
+      err.fatal = fatal;
+      err.webgpuUnavailable = Boolean(data.webgpuUnavailable);
+      err.requiresWebGPU = Boolean(data.requiresWebGPU);
+      if (data.modelId) err.modelId = data.modelId;
+
       const reqId = data.requestId;
+      if (fatal) {
+        if (reqId && pendingRequests.has(reqId)) {
+          const entry = pendingRequests.get(reqId);
+          pendingRequests.delete(reqId);
+          entry.reject(err);
+        }
+        terminateAndRejectWorker(err);
+        return;
+      }
+
       if (reqId && pendingRequests.has(reqId)) {
         const entry = pendingRequests.get(reqId);
         pendingRequests.delete(reqId);
@@ -346,15 +395,14 @@ function ensureWorker(workerFactory = null) {
 
   workerInstance.addEventListener('error', (event) => {
     const err = new Error(event?.message || 'OpenJev worker runtime error');
-    if (pendingLoad) {
-      const active = pendingLoad;
-      pendingLoad = null;
-      active.reject(err);
-    }
-    for (const [reqId, entry] of pendingRequests.entries()) {
-      pendingRequests.delete(reqId);
-      entry.reject(err);
-    }
+    err.fatal = true;
+    terminateAndRejectWorker(err);
+  });
+
+  workerInstance.addEventListener('messageerror', () => {
+    const err = new Error('OpenJev worker message deserialization error');
+    err.fatal = true;
+    terminateAndRejectWorker(err);
   });
 
   return workerInstance;
@@ -364,23 +412,13 @@ export function getLoadedOpenJevModelId() {
   return workerLoadedModelId;
 }
 
+export function isOpenJevWorkerActive() {
+  return Boolean(workerInstance);
+}
+
 export function resetOpenJevWorker() {
-  if (workerInstance && typeof workerInstance.terminate === 'function') {
-    workerInstance.terminate();
-  }
-  workerInstance = null;
-  workerLoadedModelId = null;
   const supersededErr = new Error('OpenJev worker superseded');
-  supersededErr.superseded = true;
-  if (pendingLoad) {
-    const active = pendingLoad;
-    pendingLoad = null;
-    active.reject?.(supersededErr);
-  }
-  for (const [reqId, entry] of pendingRequests.entries()) {
-    pendingRequests.delete(reqId);
-    entry.reject?.(supersededErr);
-  }
+  terminateAndRejectWorker(supersededErr, { isSuperseded: true });
 }
 
 export const DEFAULT_OPENJEV_MODEL_ID = 'minicpm5-2b';
@@ -389,16 +427,16 @@ export async function loadOpenJevModel(modelId = DEFAULT_OPENJEV_MODEL_ID, onPro
   if (options?.supersede && pendingLoad && pendingLoad.modelId !== modelId) {
     resetOpenJevWorker();
   }
-  const worker = ensureWorker(options.workerFactory);
   while (pendingLoad) {
     if (pendingLoad.modelId === modelId) {
       return pendingLoad.promise;
     }
     await pendingLoad.promise.catch(() => {});
   }
-  if (workerLoadedModelId === modelId) {
+  if (workerLoadedModelId === modelId && workerInstance) {
     return { modelId, cached: true, warmupMs: 0 };
   }
+  const worker = ensureWorker(options.workerFactory);
   let resolveFn;
   let rejectFn;
   const promise = new Promise((resolve, reject) => {
@@ -412,7 +450,16 @@ export async function loadOpenJevModel(modelId = DEFAULT_OPENJEV_MODEL_ID, onPro
     reject: rejectFn,
     promise
   };
-  worker.postMessage({ type: 'load', modelId });
+  try {
+    worker.postMessage({
+      type: 'load',
+      modelId,
+      ...(options?.allowCpuFallback ? { allowCpuFallback: true } : {})
+    });
+  } catch (err) {
+    terminateAndRejectWorker(err);
+    throw err;
+  }
   return promise;
 }
 

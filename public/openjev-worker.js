@@ -26,12 +26,26 @@ function ensureWllamaPatchedAndLoaded() {
 
 export const DEFAULT_OPENJEV_MODEL_ID = 'minicpm5-2b';
 
+export const OPENJEV_WLLAMA_DEFAULTS = Object.freeze({
+  parallelDownloads: 2,
+  n_ctx: 2048,
+  n_batch: 256,
+  n_ubatch: 256,
+  cache_type_k: 'q8_0',
+  cache_type_v: 'q8_0',
+  maxWebGpuThreads: 2,
+  maxCpuThreads: 4,
+  n_parallel: 1,
+  kv_unified: true
+});
+
 // Ordered with the reliable fast-boot in-browser OpenJev default first (MiniCPM5-2B: 1.56 GB, 63.7% Jev Agreement), keeping all 3 tiers selectable
 export const OPENJEV_MODELS = {
   'minicpm5-2b': {
     name: 'MiniCPM5 2B (Default In-Browser · 63.7% Jev Agreement)',
     shortName: 'MiniCPM5 2B',
     size: '1.56 GB',
+    requiresWebGPU: true,
     typesafeAgreement: 0.637,
     authoredAccuracy: 0.686,
     url: 'https://huggingface.co/openbmb/MiniCPM5-2B-GGUF/resolve/2079a22f3beaa4e306449978533478fe0522f4b3/MiniCPM5-2B-Q4_K_M.gguf',
@@ -41,6 +55,7 @@ export const OPENJEV_MODELS = {
     name: 'Qwen3.5 4B (High-RAM Desktop · 84.5% Jev Agreement)',
     shortName: 'Qwen3.5 4B',
     size: '3.01 GB',
+    requiresWebGPU: true,
     typesafeAgreement: 0.845,
     authoredAccuracy: 0.813,
     url: 'https://huggingface.co/bartowski/Qwen_Qwen3.5-4B-GGUF/resolve/4168f45a16a1290d65a4ec0fa312ae917a4c15d6/Qwen_Qwen3.5-4B-Q4_K_M.gguf',
@@ -50,12 +65,44 @@ export const OPENJEV_MODELS = {
     name: 'Qwen3 0.6B (Ultra-Compact · 40.7% Jev Agreement)',
     shortName: 'Qwen3 0.6B',
     size: '639 MB',
+    requiresWebGPU: false,
     typesafeAgreement: 0.407,
     authoredAccuracy: 0.440,
     url: 'https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf',
     labelBase: 32
   }
 };
+
+export function getWllamaLoadOptions(
+  modelId = DEFAULT_OPENJEV_MODEL_ID,
+  { hasWebGPU = true, hardwareConcurrency = null } = {}
+) {
+  const hw = Number.isFinite(Number(hardwareConcurrency))
+    ? Number(hardwareConcurrency)
+    : typeof self !== 'undefined' && Number.isFinite(Number(self.navigator?.hardwareConcurrency))
+      ? Number(self.navigator.hardwareConcurrency)
+      : 4;
+  const n_threads = hasWebGPU
+    ? OPENJEV_WLLAMA_DEFAULTS.maxWebGpuThreads
+    : Math.min(OPENJEV_WLLAMA_DEFAULTS.maxCpuThreads, Math.max(1, Math.floor(hw / 2)));
+
+  return {
+    n_ctx: OPENJEV_WLLAMA_DEFAULTS.n_ctx,
+    n_batch: OPENJEV_WLLAMA_DEFAULTS.n_batch,
+    n_ubatch: OPENJEV_WLLAMA_DEFAULTS.n_ubatch,
+    cache_type_k: OPENJEV_WLLAMA_DEFAULTS.cache_type_k,
+    cache_type_v: OPENJEV_WLLAMA_DEFAULTS.cache_type_v,
+    n_threads,
+    n_parallel: OPENJEV_WLLAMA_DEFAULTS.n_parallel,
+    kv_unified: OPENJEV_WLLAMA_DEFAULTS.kv_unified,
+    n_gpu_layers: hasWebGPU ? 999 : 0,
+    reasoning: false,
+    reasoning_budget_tokens: 0,
+    reasoning_format: 'none',
+    default_template_kwargs: { enable_thinking: false },
+    cache_prompt: false
+  };
+}
 
 const SUB_ATTRIBUTE_CODES = new Set([
   'E_54', 'E_55', 'E_56', 'E_57', 'E_58', 'E_59',
@@ -282,23 +329,47 @@ function extractOptionLogprobs(response, labels) {
   });
 }
 
-async function loadModel(requestedModelId = DEFAULT_OPENJEV_MODEL_ID) {
+async function clearEngineState() {
+  const activeEngine = engine;
+  engine = null;
+  loadedModelId = null;
+  activeLabelBase = null;
+  lastExtractMemo = null;
+  lastEvalMemo = null;
+  if (activeEngine && typeof activeEngine.exit === 'function') {
+    await activeEngine.exit().catch(() => {});
+  }
+}
+
+function isFatalWorkerRuntimeError(err) {
+  if (!err) return false;
+  if (err.name === 'RuntimeError' || err.constructor?.name === 'WllamaRuntimeError') return true;
+  const msg = String(err?.message || err || '');
+  return /WllamaRuntimeError|RuntimeError|wllama has crashed|device\.lost|device lost|out of memory|OOM|\babort(?:ed)?\b|WebAssembly\.Memory|Cannot allocate/i.test(
+    msg
+  );
+}
+
+async function probeWebGpuAdapter() {
+  try {
+    if (typeof self !== 'undefined' && typeof self.navigator?.gpu?.requestAdapter === 'function') {
+      const adapter = await self.navigator.gpu.requestAdapter();
+      return Boolean(adapter);
+    }
+  } catch {
+    // ignore WebGPU probe errors
+  }
+  return false;
+}
+
+async function loadModel(requestedModelId = DEFAULT_OPENJEV_MODEL_ID, options = {}) {
   if (engine && loadedModelId === requestedModelId) {
     const selected = OPENJEV_MODELS[loadedModelId];
     send('ready', { warmupMs: 0, modelId: loadedModelId, modelName: selected.shortName });
     return;
   }
   if (engine) {
-    try {
-      await engine.exit();
-    } catch {
-      // ignore cleanup error
-    }
-    engine = null;
-    loadedModelId = null;
-    activeLabelBase = null;
-    lastExtractMemo = null;
-    lastEvalMemo = null;
+    await clearEngineState();
   }
 
   if (!Object.hasOwn(OPENJEV_MODELS, requestedModelId)) {
@@ -306,76 +377,89 @@ async function loadModel(requestedModelId = DEFAULT_OPENJEV_MODEL_ID) {
   }
 
   const selected = OPENJEV_MODELS[requestedModelId];
-  const wasmUrl = new URL('./vendor/wllama/wasm/wllama.wasm', self.location.href).href;
-
-  await ensureWllamaPatchedAndLoaded();
-
-  engine = new Wllama(
-    { default: wasmUrl },
-    { logger: LoggerWithoutDebug, suppressNativeLog: true, parallelDownloads: 4 }
-  );
-
-  send('loading', { message: `Downloading or reading ${selected.shortName} (${selected.size}) from browser cache...` });
-  const loadStart = performance.now();
-
-  await engine.loadModelFromUrl(selected.url, {
-    n_ctx: 3072,
-    n_batch: 512,
-    n_parallel: 1,
-    kv_unified: true,
-    n_gpu_layers: 999,
-    reasoning: false,
-    reasoning_budget_tokens: 0,
-    reasoning_format: 'none',
-    default_template_kwargs: { enable_thinking: false },
-    cache_prompt: false,
-    progressCallback: ({ loaded, total }) => {
-      const pct = total ? Math.round((loaded / total) * 100) : 0;
-      send('progress', {
-        loaded,
-        total,
-        percent: pct,
-        text: total ? `${pct}% of ${selected.shortName} (${selected.size})` : `Loading ${selected.shortName}...`
-      });
-    }
-  });
-
-  const loadMs = Math.round(performance.now() - loadStart);
-  send('loaded', { loadMs, modelId: requestedModelId, modelName: selected.shortName });
-  send('loading', { message: `Warming up ${selected.shortName} 1-token direct logit pass...` });
-
-  const warmupStart = performance.now();
-  const warmupResp = await engine.createChatCompletion({
-    messages: [{ role: 'user', content: 'Reply with A or B.' }],
-    max_tokens: 1,
-    temperature: 1,
-    top_k: 0,
-    top_p: 1,
-    logprobs: true,
-    top_logprobs: 20,
-    grammar: 'root ::= "A" | "B"',
-    cache_prompt: false,
-    chat_template_kwargs: { enable_thinking: false }
-  });
-
-  const probeEntries = warmupResp.choices?.[0]?.logprobs?.content?.[0]?.top_logprobs ?? [];
-  const entryA = probeEntries.find((item) => item.token === 'A' || (item.bytes?.length === 1 && item.bytes[0] === 65));
-  const entryB = probeEntries.find((item) => item.token === 'B' || (item.bytes?.length === 1 && item.bytes[0] === 66));
-  if (Number.isInteger(entryA?.id) && Number.isInteger(entryB?.id) && entryB.id === entryA.id + 1) {
-    activeLabelBase = entryA.id;
-  } else {
-    // Grammar already constrains A/B/.. tokens cleanly; never apply an unverified logit_bias offset
-    activeLabelBase = null;
+  const hasWebGPU = await probeWebGpuAdapter();
+  if (!hasWebGPU && selected.requiresWebGPU && !options?.allowCpuFallback) {
+    const err = new Error(
+      `${selected.shortName} (${selected.size}) requires WebGPU hardware acceleration to avoid browser renderer OOM.`
+    );
+    err.webgpuUnavailable = true;
+    err.requiresWebGPU = true;
+    err.modelId = requestedModelId;
+    throw err;
   }
 
-  loadedModelId = requestedModelId;
-  send('ready', {
-    warmupMs: Math.round(performance.now() - warmupStart),
-    loadMs,
-    modelId: loadedModelId,
-    modelName: selected.shortName,
-    labelBase: activeLabelBase
-  });
+  const wasmUrl = new URL('./vendor/wllama/wasm/wllama.wasm', self.location.href).href;
+
+  try {
+    await ensureWllamaPatchedAndLoaded();
+
+    engine = new Wllama(
+      { default: wasmUrl },
+      {
+        logger: LoggerWithoutDebug,
+        suppressNativeLog: true,
+        parallelDownloads: OPENJEV_WLLAMA_DEFAULTS.parallelDownloads
+      }
+    );
+
+    send('loading', { message: `Downloading or reading ${selected.shortName} (${selected.size}) from browser cache...` });
+    const loadStart = performance.now();
+
+    const loadOpts = getWllamaLoadOptions(requestedModelId, { hasWebGPU });
+    await engine.loadModelFromUrl(selected.url, {
+      ...loadOpts,
+      progressCallback: ({ loaded, total }) => {
+        const pct = total ? Math.round((loaded / total) * 100) : 0;
+        send('progress', {
+          loaded,
+          total,
+          percent: pct,
+          text: total ? `${pct}% of ${selected.shortName} (${selected.size})` : `Loading ${selected.shortName}...`
+        });
+      }
+    });
+
+    const loadMs = Math.round(performance.now() - loadStart);
+    send('loaded', { loadMs, modelId: requestedModelId, modelName: selected.shortName });
+    send('loading', { message: `Warming up ${selected.shortName} 1-token direct logit pass...` });
+
+    const warmupStart = performance.now();
+    const warmupResp = await engine.createChatCompletion({
+      messages: [{ role: 'user', content: 'Reply with A or B.' }],
+      max_tokens: 1,
+      temperature: 1,
+      top_k: 0,
+      top_p: 1,
+      logprobs: true,
+      top_logprobs: 20,
+      grammar: 'root ::= "A" | "B"',
+      cache_prompt: false,
+      chat_template_kwargs: { enable_thinking: false }
+    });
+
+    const probeEntries = warmupResp.choices?.[0]?.logprobs?.content?.[0]?.top_logprobs ?? [];
+    const entryA = probeEntries.find((item) => item.token === 'A' || (item.bytes?.length === 1 && item.bytes[0] === 65));
+    const entryB = probeEntries.find((item) => item.token === 'B' || (item.bytes?.length === 1 && item.bytes[0] === 66));
+    if (Number.isInteger(entryA?.id) && Number.isInteger(entryB?.id) && entryB.id === entryA.id + 1) {
+      activeLabelBase = entryA.id;
+    } else {
+      // Grammar already constrains A/B/.. tokens cleanly; never apply an unverified logit_bias offset
+      activeLabelBase = null;
+    }
+
+    loadedModelId = requestedModelId;
+    send('ready', {
+      warmupMs: Math.round(performance.now() - warmupStart),
+      loadMs,
+      modelId: loadedModelId,
+      modelName: selected.shortName,
+      labelBase: activeLabelBase,
+      hasWebGPU
+    });
+  } catch (err) {
+    await clearEngineState();
+    throw err;
+  }
 }
 
 async function runSingleDirectChoice(stateText, questionText, optionItems, systemPromptOrOpts = null) {
@@ -1607,7 +1691,7 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
     workerMessageQueue = workerMessageQueue.then(async () => {
       try {
         if (data.type === 'load') {
-          await loadModel(data.modelId);
+          await loadModel(data.modelId, { allowCpuFallback: Boolean(data.allowCpuFallback) });
         } else if (data.type === 'extract_findings') {
           await extractClinicalFindings(data);
         } else if (data.type === 'evaluate') {
@@ -1621,7 +1705,18 @@ if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') 
           });
         }
       } catch (err) {
-        send('error', { requestId, message: err?.message || String(err) });
+        const fatal = Boolean(err?.fatal) || isFatalWorkerRuntimeError(err);
+        if (fatal) {
+          await clearEngineState();
+        }
+        send('error', {
+          requestId,
+          message: err?.message || String(err),
+          fatal,
+          webgpuUnavailable: Boolean(err?.webgpuUnavailable),
+          requiresWebGPU: Boolean(err?.requiresWebGPU),
+          modelId: err?.modelId || data?.modelId || null
+        });
       }
     });
   });

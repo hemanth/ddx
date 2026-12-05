@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   openApp,
+  ensureOpenJevReady,
   selectOpenJevModel,
   startBlankPatient,
   submitHpiNote,
@@ -605,6 +606,285 @@ export function buildTier5Tests() {
           const chart = await readChartBuckets(page);
           assert.ok(chart.positives.some((p) => p.code === 'E_181'), 'Expected fresh E_181 charted');
           assert.ok(!chart.positives.some((p) => p.code === 'E_194'), 'Stale E_194 from superseded run must not leak into chart');
+          await assertNoRuntimeErrors();
+        } finally {
+          await session.close();
+        }
+      }
+    },
+    {
+      id: 'T5-E11',
+      tier: 5,
+      feature: 'F-E7+F-E1',
+      description: 'G-23: Passive page open fires zero .gguf downloads; HPI focus triggers lazy OpenJev load',
+      async run(ctx) {
+        const session = await ctx.openIsolatedSession();
+        try {
+          const { page, assertNoRuntimeErrors } = session;
+          const ggufRequests = [];
+
+          await page.route('**/api/catalog', async (route) => {
+            const resp = await route.fetch();
+            const json = await resp.json();
+            json.engine = { ...(json.engine || {}), liveJevReady: false };
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json; charset=utf-8',
+              body: JSON.stringify(json)
+            });
+          });
+          await page.route('**/*.gguf*', (route) => {
+            ggufRequests.push(route.request().url());
+            // Hold download without completing so we verify intent trigger without downloading 1.56 GB
+          });
+
+          await openApp(page, ctx.baseUrl);
+          await page.waitForTimeout(1500);
+
+          assert.equal(
+            ggufRequests.length,
+            0,
+            `Expected zero .gguf requests on passive page open, got ${JSON.stringify(ggufRequests)}`
+          );
+          const bootEvents = await page.evaluate(() => window.__ddxWorkerEvents || []);
+          assert.equal(
+            bootEvents.some((e) => e.dir === 'out' && e.data?.type === 'load'),
+            false,
+            'Expected zero worker load messages on passive page open'
+          );
+
+          const ui = await readWinnerAndTriage(page);
+          assert.ok(ui.name.length > 0, 'Expected QMR-DT preset winner rendered in standby mode');
+          const standbyStatus = (await page.locator('#openjev-status-text').textContent()) || '';
+          const standbyBadge = (await page.locator('#nlp-parse-status-badge').textContent()) || '';
+          assert.match(standbyStatus, /Standby/i, `Expected Standby status text, got "${standbyStatus}"`);
+          assert.match(standbyBadge, /Standby/i, `Expected Standby badge text, got "${standbyBadge}"`);
+
+          // Now express user intent by focusing #clinical-narrative-input
+          await page.focus('#clinical-narrative-input');
+          await page.waitForFunction(
+            () => (window.__ddxWorkerEvents || []).some((e) => e.dir === 'out' && e.data?.type === 'load'),
+            null,
+            { timeout: 10000 }
+          );
+          const deadline = Date.now() + 10000;
+          while (ggufRequests.length === 0 && Date.now() < deadline) {
+            await page.waitForTimeout(100);
+          }
+          assert.ok(ggufRequests.length >= 1, 'Expected .gguf download to initiate after HPI focus intent');
+          await assertNoRuntimeErrors();
+        } finally {
+          await session.close();
+        }
+      }
+    },
+    {
+      id: 'T5-E12',
+      tier: 5,
+      feature: 'F-E7+F-E1',
+      description: 'G-25: UI recovers cleanly from worker.onerror crash and fatal WllamaRuntimeError without hanging',
+      async run(ctx) {
+        const session = await ctx.openIsolatedSession();
+        try {
+          const { page, getRuntimeErrors } = session;
+          let workerBootCount = 0;
+
+          await page.route('**/openjev-worker.js*', (route) => {
+            workerBootCount += 1;
+            const boot = workerBootCount;
+            const body = `
+              const BOOT_NUM = ${boot};
+              self.addEventListener('message', ({ data }) => {
+                if (!data || typeof data !== 'object') return;
+                if (data.type === 'load') {
+                  if (BOOT_NUM === 1) {
+                    setTimeout(() => { throw new Error('Simulated worker.onerror crash'); }, 10);
+                    return;
+                  }
+                  setTimeout(() => {
+                    self.postMessage({ type: 'ready', modelId: data.modelId, modelName: data.modelId, warmupMs: 1 });
+                  }, 10);
+                } else if (data.type === 'extract_findings') {
+                  if (BOOT_NUM === 2) {
+                    setTimeout(() => {
+                      self.postMessage({
+                        type: 'error',
+                        requestId: data.requestId,
+                        fatal: true,
+                        message: 'WllamaRuntimeError: Aborted(OOM)'
+                      });
+                    }, 10);
+                    return;
+                  }
+                  setTimeout(() => {
+                    self.postMessage({
+                      type: 'extract_result',
+                      requestId: data.requestId,
+                      modelId: data.modelId || 'minicpm5-2b',
+                      present: [{ code: 'E_201', baseCode: 'E_201', label: 'Cough', span: 'cough', confidence: 0.94, source: 'system_one' }],
+                      absent: [],
+                      antecedents: [],
+                      extractionMethod: 'openjev_system_one',
+                      latencyMs: 5
+                    });
+                  }, 10);
+                } else if (data.type === 'evaluate') {
+                  self.postMessage({
+                    type: 'evaluated',
+                    requestId: data.requestId,
+                    modelId: 'minicpm5-2b',
+                    model: 'openjev/minicpm5-2b',
+                    latencyMs: 5,
+                    readouts: 10
+                  });
+                }
+              });
+            `;
+            return route.fulfill({
+              status: 200,
+              headers: {
+                'Content-Type': 'application/javascript; charset=utf-8',
+                'Cross-Origin-Embedder-Policy': 'credentialless',
+                'Cross-Origin-Resource-Policy': 'same-origin'
+              },
+              body
+            });
+          });
+
+          await openApp(page, ctx.baseUrl);
+          await selectOpenJevModel(page, 'minicpm5-2b');
+          await startBlankPatient(page);
+
+          // 1. Trigger boot #1 worker.onerror during intent load on HPI focus
+          await page.focus('#clinical-narrative-input');
+          await page.waitForFunction(
+            () => {
+              const badge = document.getElementById('nlp-parse-status-badge')?.textContent || '';
+              const btn = document.getElementById('run-btn-label')?.textContent || '';
+              return /Failed|Error/i.test(badge) && /Update Differential/i.test(btn);
+            },
+            null,
+            { timeout: 10000 }
+          );
+
+          // 2. Submit HPI -> spawns worker #2, loads cleanly, then hits fatal WllamaRuntimeError on extract
+          await page.fill('#clinical-narrative-input', 'persistent cough');
+          await page.click('#btn-run-diagnosis');
+          await page.waitForFunction(
+            () => {
+              const badge = document.getElementById('nlp-parse-status-badge')?.textContent || '';
+              const btn = document.getElementById('run-btn-label')?.textContent || '';
+              return /OpenJev Error/i.test(badge) && /Update Differential/i.test(btn) && !/Queued/i.test(badge);
+            },
+            null,
+            { timeout: 10000 }
+          );
+
+          // 3. Retry HPI again -> spawns worker #3, recovers cleanly and charts E_201
+          await submitHpiNote(page, { age: 40, sex: 'F', narrative: 'dry cough for 2 days' });
+          const chart = await readChartBuckets(page);
+          assert.ok(chart.positives.some((p) => p.code === 'E_201'), 'Expected fresh worker #3 to extract and chart E_201');
+          assert.ok(workerBootCount >= 3, `Expected >= 3 worker spawns across crash recoveries, got ${workerBootCount}`);
+
+          const errs = await getRuntimeErrors({ allowConsoleError: true });
+          assert.equal(errs.pageErrors.length, 0, `Unexpected pageErrors: ${errs.pageErrors.join(' | ')}`);
+          assert.equal(errs.localHttpErrors.length, 0, `Unexpected HTTP errors: ${JSON.stringify(errs.localHttpErrors)}`);
+        } finally {
+          await session.close();
+        }
+      }
+    },
+    {
+      id: 'T5-E13',
+      tier: 5,
+      feature: 'F-E7',
+      description: 'G-26 & G-27: pagehide terminates worker & BroadcastChannel releases hidden tab GPU memory',
+      async run(ctx) {
+        const session = await ctx.openIsolatedSession();
+        try {
+          const { page, assertNoRuntimeErrors } = session;
+          let workerSpawnCount = 0;
+
+          await page.route('**/openjev-worker.js*', (route) => {
+            workerSpawnCount += 1;
+            return route.fulfill({
+              status: 200,
+              headers: {
+                'Content-Type': 'application/javascript; charset=utf-8',
+                'Cross-Origin-Embedder-Policy': 'credentialless',
+                'Cross-Origin-Resource-Policy': 'same-origin'
+              },
+              body: buildMockWorkerScript({
+                extractResult: {
+                  present: [{ code: 'E_201', baseCode: 'E_201', label: 'Cough', span: 'cough', confidence: 0.92, source: 'system_one' }],
+                  absent: [],
+                  antecedents: []
+                }
+              })
+            });
+          });
+
+          await openApp(page, ctx.baseUrl);
+          await ensureOpenJevReady(page, 'minicpm5-2b');
+
+          const beforeHide = await page.evaluate(async () => {
+            const eng = await import(new URL('./clinical-browser-engine.js?v=5', window.location.href).href);
+            return { loaded: eng.getLoadedOpenJevModelId(), active: eng.isOpenJevWorkerActive() };
+          });
+          assert.equal(beforeHide.loaded, 'minicpm5-2b');
+          assert.equal(beforeHide.active, true);
+
+          // Part A: pagehide releases worker & resets loadedModelId
+          await page.evaluate(() => {
+            window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }));
+          });
+          await page.waitForTimeout(100);
+
+          const afterHide = await page.evaluate(async () => {
+            const eng = await import(new URL('./clinical-browser-engine.js?v=5', window.location.href).href);
+            return { loaded: eng.getLoadedOpenJevModelId(), active: eng.isOpenJevWorkerActive() };
+          });
+          assert.equal(afterHide.loaded, null, 'Expected getLoadedOpenJevModelId() === null after pagehide');
+          assert.equal(afterHide.active, false, 'Expected worker terminated after pagehide');
+
+          // Subsequent run spawns fresh worker and works cleanly
+          await startBlankPatient(page);
+          await submitHpiNote(page, { age: 36, sex: 'F', narrative: 'cough' });
+          assert.ok(workerSpawnCount >= 2, `Expected fresh worker spawned after pagehide, got ${workerSpawnCount}`);
+
+          // Part B: BroadcastChannel('ddx-openjev-lifecycle') releases hidden tab worker
+          await page.evaluate(() => {
+            Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+            const ch = new BroadcastChannel('ddx-openjev-lifecycle');
+            ch.postMessage({ type: 'openjev_claiming_gpu', tabId: 'peer-active-tab', modelId: 'minicpm5-2b', ts: Date.now() });
+            ch.close();
+          });
+
+          await page.waitForFunction(
+            () => /GPU memory released for active tab/i.test(document.getElementById('openjev-status-text')?.textContent || ''),
+            null,
+            { timeout: 5000 }
+          );
+          const afterBroadcast = await page.evaluate(async () => {
+            const eng = await import(new URL('./clinical-browser-engine.js?v=5', window.location.href).href);
+            return {
+              loaded: eng.getLoadedOpenJevModelId(),
+              active: eng.isOpenJevWorkerActive(),
+              status: document.getElementById('openjev-status-text')?.textContent || ''
+            };
+          });
+          assert.equal(afterBroadcast.loaded, null, 'Expected hidden tab worker released on BroadcastChannel claim');
+          assert.equal(afterBroadcast.active, false, 'Expected hidden tab worker terminated');
+          assert.match(afterBroadcast.status, /GPU memory released for active tab/i);
+
+          // Restore visible and verify clean resume
+          await page.evaluate(() => {
+            Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+          });
+          await startBlankPatient(page);
+          await submitHpiNote(page, { age: 36, sex: 'F', narrative: 'cough again' });
+          const chart = await readChartBuckets(page);
+          assert.ok(chart.positives.some((p) => p.code === 'E_201'), 'Expected clean resume after BroadcastChannel release');
           await assertNoRuntimeErrors();
         } finally {
           await session.close();
