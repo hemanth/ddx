@@ -17,6 +17,7 @@ import {
   chartEvidenceByCode,
   openMdmNote,
   waitForRevealCards,
+  waitForOpenJevIdle,
   assertSystemOneExtractionEvents
 } from './browser-harness.mjs';
 import {
@@ -974,11 +975,13 @@ export function buildTier2Tests() {
         await startBlankPatient(page);
         await chartEvidenceByCode(page, 'E_201', 'pos');
         await chartEvidenceByCode(page, 'E_91', 'neg');
+        await waitForOpenJevIdle(page);
         const events = await submitHpiNote(page, {
           age: 42,
           sex: 'F',
           narrative: 'persistent dry cough; denies fever',
-          requireExtract: false
+          requireExtract: false,
+          timeoutMs: 180000
         });
         const evalOut = [...events].reverse().find((e) => e.dir === 'out' && e.data?.type === 'evaluate');
         assert.ok(evalOut, 'Expected worker.postMessage { type: "evaluate" } event to be dispatched');

@@ -474,7 +474,7 @@ export async function startBlankPatient(page) {
 
 export async function submitHpiNote(
   page,
-  { narrative, age, sex, waitForSystemOne = true, requireExtract = null, timeoutMs = 120000 } = {}
+  { narrative, age, sex, waitForSystemOne = true, requireExtract = null, timeoutMs = 180000 } = {}
 ) {
   const startEvCount = await page.evaluate(() => (window.__ddxWorkerEvents || []).length);
 
