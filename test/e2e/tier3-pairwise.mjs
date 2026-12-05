@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {
   openApp,
+  ensureOpenJevReady,
+  waitForOpenJevIdle,
   selectOpenJevModel,
   startBlankPatient,
   submitHpiNote,
@@ -101,12 +103,14 @@ export function buildTier3Tests() {
         // Doctor manually flips Fever to Denied and adds Wheezing via ROS
         await chartEvidenceByCode(page, 'E_91', 'neg');
         await toggleEvidenceViaRos(page, 'cardiopulmonary', 'E_214', 'pos');
+        await waitForOpenJevIdle(page);
 
         // Re-submit expanded HPI
         const ev2 = await submitHpiNote(page, {
           age: 45,
           sex: 'F',
-          narrative: 'cough and fever and shortness of breath'
+          narrative: 'cough and fever and shortness of breath',
+          timeoutMs: 180000
         });
         assertSystemOneExtractionEvents(ev2, 'T3-03 step 2');
 
@@ -197,8 +201,8 @@ export function buildTier3Tests() {
         await page.click('#btn-mode-openjev');
         await page.click('#btn-close-engine');
 
-        await selectOpenJevModel(page, ctx.modelId);
-        await selectPreset(page, 'ddx-01-anaphylaxis', { waitForEval: true });
+        await ensureOpenJevReady(page, ctx.modelId);
+        await selectPreset(page, 'ddx-01-anaphylaxis', { waitForEval: true, timeoutMs: 120000 });
         const ui2 = await readWinnerAndTriage(page);
         assert.equal(ui2.esiLevel, 1);
         assert.match(ui2.ordersText, /Epinephrine/i);

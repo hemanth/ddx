@@ -120,6 +120,17 @@ const WORKER_SPY_INIT_SCRIPT = () => {
         }
         return origPost(message, transfer);
       };
+
+      const origTerminate = this.terminate.bind(this);
+      this.terminate = () => {
+        window.__ddxWorkerEvents.push({
+          url: urlStr,
+          dir: 'ctrl',
+          ts: Date.now(),
+          data: { type: 'terminated' }
+        });
+        return origTerminate();
+      };
     }
   };
 };
@@ -318,12 +329,14 @@ export async function selectOpenJevModel(page, modelId = 'qwen3-0.6b') {
 }
 
 export async function ensureOpenJevReady(page, modelId = 'qwen3-0.6b', { timeoutMs = 240000 } = {}) {
+  const startEvCount = await page.evaluate(() => (window.__ddxWorkerEvents || []).length);
   await selectOpenJevModel(page, modelId);
 
   const alreadyReady = await page.evaluate((mid) => {
     const evs = window.__ddxWorkerEvents || [];
     for (let i = evs.length - 1; i >= 0; i--) {
       const d = evs[i]?.data;
+      if (d?.type === 'terminated' || d?.type === 'error') return false;
       if (d?.type === 'ready' && d?.modelId === mid) return true;
       if (d?.type === 'load' && d?.modelId !== mid) return false;
     }
@@ -339,24 +352,27 @@ export async function ensureOpenJevReady(page, modelId = 'qwen3-0.6b', { timeout
 
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
-      const state = await page.evaluate((mid) => {
-        const evs = window.__ddxWorkerEvents || [];
-        let ready = false;
-        let err = null;
-        for (let i = evs.length - 1; i >= 0; i--) {
-          const d = evs[i]?.data;
-          if (evs[i]?.dir === 'in' && d?.type === 'error') {
-            err = d.message || 'Unknown worker error';
-            break;
+      const state = await page.evaluate(
+        ({ mid, sinceIdx }) => {
+          const evs = (window.__ddxWorkerEvents || []).slice(sinceIdx);
+          let ready = false;
+          let err = null;
+          for (let i = evs.length - 1; i >= 0; i--) {
+            const d = evs[i]?.data;
+            if (evs[i]?.dir === 'in' && d?.type === 'error') {
+              err = d.message || 'Unknown worker error';
+              break;
+            }
+            if (evs[i]?.dir === 'in' && d?.type === 'ready' && d?.modelId === mid) {
+              ready = true;
+              break;
+            }
           }
-          if (evs[i]?.dir === 'in' && d?.type === 'ready' && d?.modelId === mid) {
-            ready = true;
-            break;
-          }
-        }
-        const statusText = document.getElementById('openjev-status-text')?.textContent || '';
-        return { ready, err, statusText };
-      }, modelId);
+          const statusText = document.getElementById('openjev-status-text')?.textContent || '';
+          return { ready, err, statusText };
+        },
+        { mid: modelId, sinceIdx: startEvCount }
+      );
 
       if (state.err) {
         throw new Error(`OpenJev worker failed while loading ${modelId}: ${state.err}`);
@@ -365,10 +381,13 @@ export async function ensureOpenJevReady(page, modelId = 'qwen3-0.6b', { timeout
       await page.waitForTimeout(350);
     }
 
-    const finalReady = await page.evaluate((mid) => {
-      const evs = window.__ddxWorkerEvents || [];
-      return evs.some((e) => e.dir === 'in' && e.data?.type === 'ready' && e.data?.modelId === mid);
-    }, modelId);
+    const finalReady = await page.evaluate(
+      ({ mid, sinceIdx }) => {
+        const evs = (window.__ddxWorkerEvents || []).slice(sinceIdx);
+        return evs.some((e) => e.dir === 'in' && e.data?.type === 'ready' && e.data?.modelId === mid);
+      },
+      { mid: modelId, sinceIdx: startEvCount }
+    );
     if (!finalReady) {
       throw new Error(`Timed out after ${timeoutMs}ms waiting for OpenJev model ${modelId} ready`);
     }
@@ -378,6 +397,56 @@ export async function ensureOpenJevReady(page, modelId = 'qwen3-0.6b', { timeout
       await page.click('#btn-close-engine');
     }
   }
+}
+
+export async function waitForOpenJevIdle(page, { settleDelayMs = 450, timeoutMs = 120000 } = {}) {
+  if (settleDelayMs > 0) {
+    await page.waitForTimeout(settleDelayMs);
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const state = await page.evaluate(() => {
+      const evs = window.__ddxWorkerEvents || [];
+      let lastTermIdx = -1;
+      for (let i = evs.length - 1; i >= 0; i--) {
+        if (evs[i]?.dir === 'ctrl' && evs[i]?.data?.type === 'terminated') {
+          lastTermIdx = i;
+          break;
+        }
+      }
+      const activeEvs = lastTermIdx >= 0 ? evs.slice(lastTermIdx + 1) : evs;
+      const sentExtract = activeEvs
+        .filter((e) => e.dir === 'out' && e.data?.type === 'extract_findings')
+        .map((e) => e.data?.requestId)
+        .filter(Boolean);
+      const doneExtract = new Set(
+        activeEvs
+          .filter((e) => e.dir === 'in' && (e.data?.type === 'extract_result' || e.data?.type === 'error'))
+          .map((e) => e.data?.requestId)
+          .filter(Boolean)
+      );
+      const sentEval = activeEvs
+        .filter((e) => e.dir === 'out' && e.data?.type === 'evaluate')
+        .map((e) => e.data?.requestId)
+        .filter(Boolean);
+      const doneEval = new Set(
+        activeEvs
+          .filter((e) => e.dir === 'in' && (e.data?.type === 'evaluated' || e.data?.type === 'error'))
+          .map((e) => e.data?.requestId)
+          .filter(Boolean)
+      );
+      const extractPending = sentExtract.some((id) => !doneExtract.has(id));
+      const evalPending = sentEval.some((id) => !doneEval.has(id));
+      const btnLabel = document.getElementById('run-btn-label')?.textContent?.trim() || '';
+      const uiBusy = /Analyzing|Evaluating|Queued/i.test(btnLabel);
+      return { extractPending, evalPending, uiBusy };
+    });
+    if (!state.extractPending && !state.evalPending && !state.uiBusy) {
+      return;
+    }
+    await page.waitForTimeout(250);
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for pending OpenJev evaluation to become idle`);
 }
 
 export async function waitForRevealCards(page, timeoutMs = 15000) {

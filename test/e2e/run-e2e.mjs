@@ -209,12 +209,25 @@ async function main() {
   let sharedSession = null;
   let openJevPreparedModel = null;
 
+  async function closeSharedSession() {
+    openJevPreparedModel = null;
+    if (sharedSession) {
+      const s = sharedSession;
+      sharedSession = null;
+      await s.close().catch(() => {});
+    }
+  }
+
   const ctx = {
     baseUrl,
     modelId,
     isLocalServer: !explicitBaseUrl,
     serverHarness,
+    closeSharedSession,
     async openIsolatedSession(opts = {}) {
+      if (!opts.keepSharedSession) {
+        await closeSharedSession();
+      }
       return launchBrowserSession({ baseUrl, isolated: true, ...opts });
     },
     async prepareSharedPage({ openJev = false } = {}) {
@@ -232,9 +245,26 @@ async function main() {
         }
       });
       await sharedSession.resetCollectors();
-      if (openJev && openJevPreparedModel !== modelId) {
-        await ensureOpenJevReady(sharedSession.page, modelId);
-        openJevPreparedModel = modelId;
+      if (openJev) {
+        const needsReady =
+          openJevPreparedModel !== modelId ||
+          (await sharedSession.page.evaluate((mid) => {
+            const selected = document.getElementById('engine-mode-select')?.value || '';
+            if (selected !== `openjev:${mid}`) return true;
+            const evs = window.__ddxWorkerEvents || [];
+            for (let i = evs.length - 1; i >= 0; i--) {
+              const d = evs[i]?.data;
+              if (d?.type === 'ready' && d?.modelId === mid) return false;
+              if (d?.type === 'terminated' || d?.type === 'error' || (d?.type === 'load' && d?.modelId !== mid)) {
+                return true;
+              }
+            }
+            return true;
+          }, modelId));
+        if (needsReady) {
+          await ensureOpenJevReady(sharedSession.page, modelId);
+          openJevPreparedModel = modelId;
+        }
       }
       return sharedSession;
     }
@@ -321,9 +351,7 @@ async function main() {
     console.log(`[DDx E2E] Summary: ${passed}/${selected.length} passed, ${failed} failed (total registered: ${allTests.length})`);
     if (failed > 0) process.exitCode = 1;
   } finally {
-    if (sharedSession) {
-      await sharedSession.close().catch(() => {});
-    }
+    await closeSharedSession();
     if (serverHarness) {
       await serverHarness.close().catch(() => {});
     }
