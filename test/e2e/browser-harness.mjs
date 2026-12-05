@@ -432,10 +432,36 @@ export async function submitHpiNote(
     while (Date.now() < deadline) {
       const status = await page.evaluate((sinceIdx) => {
         const evs = (window.__ddxWorkerEvents || []).slice(sinceIdx);
-        const sentExtract = evs.some((e) => e.dir === 'out' && e.data?.type === 'extract_findings');
-        const gotExtract = evs.some((e) => e.dir === 'in' && e.data?.type === 'extract_result');
-        const sentEval = evs.some((e) => e.dir === 'out' && e.data?.type === 'evaluate');
-        const gotEval = evs.some((e) => e.dir === 'in' && e.data?.type === 'evaluated');
+        const sentExtractIds = evs
+          .filter((e) => e.dir === 'out' && e.data?.type === 'extract_findings')
+          .map((e) => e.data?.requestId)
+          .filter(Boolean);
+        const gotExtractIds = new Set(
+          evs
+            .filter((e) => e.dir === 'in' && e.data?.type === 'extract_result')
+            .map((e) => e.data?.requestId)
+            .filter(Boolean)
+        );
+        const sentEvalIds = evs
+          .filter((e) => e.dir === 'out' && e.data?.type === 'evaluate')
+          .map((e) => e.data?.requestId)
+          .filter(Boolean);
+        const gotEvalIds = new Set(
+          evs
+            .filter((e) => e.dir === 'in' && e.data?.type === 'evaluated')
+            .map((e) => e.data?.requestId)
+            .filter(Boolean)
+        );
+        const sentExtract = sentExtractIds.length > 0 || evs.some((e) => e.dir === 'out' && e.data?.type === 'extract_findings');
+        const gotExtract =
+          sentExtractIds.length > 0
+            ? sentExtractIds.every((id) => gotExtractIds.has(id))
+            : evs.some((e) => e.dir === 'in' && e.data?.type === 'extract_result');
+        const sentEval = sentEvalIds.length > 0 || evs.some((e) => e.dir === 'out' && e.data?.type === 'evaluate');
+        const gotEval =
+          sentEvalIds.length > 0
+            ? sentEvalIds.every((id) => gotEvalIds.has(id))
+            : evs.some((e) => e.dir === 'in' && e.data?.type === 'evaluated');
         const workerErr = evs.find((e) => e.dir === 'in' && e.data?.type === 'error')?.data?.message || null;
         const btnLabel = document.getElementById('run-btn-label')?.textContent?.trim() || '';
         const mode = document.getElementById('engine-mode-select')?.value || '';
@@ -455,6 +481,10 @@ export async function submitHpiNote(
         continue;
       }
       if (status.sentEval && !status.gotEval) {
+        await page.waitForTimeout(250);
+        continue;
+      }
+      if (/Analyzing|Evaluating|Queued/i.test(status.btnLabel)) {
         await page.waitForTimeout(250);
         continue;
       }
@@ -498,15 +528,57 @@ export async function selectPreset(page, caseId, { waitForEval = false, timeoutM
 
   if (waitForEval) {
     const deadline = Date.now() + timeoutMs;
+    let settled = false;
     while (Date.now() < deadline) {
-      const done = await page.evaluate((sinceIdx) => {
+      const status = await page.evaluate((sinceIdx) => {
         const evs = (window.__ddxWorkerEvents || []).slice(sinceIdx);
-        const sentEval = evs.some((e) => e.dir === 'out' && e.data?.type === 'evaluate');
-        const gotEval = evs.some((e) => e.dir === 'in' && e.data?.type === 'evaluated');
-        return !sentEval || gotEval;
+        const sentEvalIds = evs
+          .filter((e) => e.dir === 'out' && e.data?.type === 'evaluate')
+          .map((e) => e.data?.requestId)
+          .filter(Boolean);
+        const gotEvalIds = new Set(
+          evs
+            .filter((e) => e.dir === 'in' && e.data?.type === 'evaluated')
+            .map((e) => e.data?.requestId)
+            .filter(Boolean)
+        );
+        const sentEval = sentEvalIds.length > 0 || evs.some((e) => e.dir === 'out' && e.data?.type === 'evaluate');
+        const gotEval =
+          sentEvalIds.length > 0
+            ? sentEvalIds.every((id) => gotEvalIds.has(id))
+            : evs.some((e) => e.dir === 'in' && e.data?.type === 'evaluated');
+        const errEv = evs.find(
+          (e) =>
+            e.dir === 'in' &&
+            e.data?.type === 'error' &&
+            (!e.data?.requestId || sentEvalIds.length === 0 || sentEvalIds.includes(e.data.requestId))
+        );
+        const workerErr = errEv?.data?.message || null;
+        const btnLabel = document.getElementById('run-btn-label')?.textContent?.trim() || '';
+        const mode = document.getElementById('engine-mode-select')?.value || '';
+        return { sentEval, gotEval, workerErr, btnLabel, mode };
       }, startEvCount);
-      if (done) break;
-      await page.waitForTimeout(250);
+
+      if (status.workerErr) {
+        throw new Error(`OpenJev worker error during preset evaluation: ${status.workerErr}`);
+      }
+      if (/Analyzing|Evaluating|Queued/i.test(status.btnLabel)) {
+        await page.waitForTimeout(250);
+        continue;
+      }
+      if (status.mode.startsWith('openjev:') && (!status.sentEval || !status.gotEval)) {
+        await page.waitForTimeout(250);
+        continue;
+      }
+      if (status.sentEval && !status.gotEval) {
+        await page.waitForTimeout(250);
+        continue;
+      }
+      settled = true;
+      break;
+    }
+    if (!settled) {
+      throw new Error(`Timed out after ${timeoutMs}ms waiting for preset evaluation to settle`);
     }
   }
 }
@@ -722,13 +794,26 @@ export async function chartEvidenceByCode(page, code, polarity = 'pos') {
 }
 
 export function assertSystemOneExtractionEvents(events, contextLabel = 'HPI analysis') {
-  const outExtract = events.find((e) => e.dir === 'out' && e.data?.type === 'extract_findings');
-  const inExtract = events.find((e) => e.dir === 'in' && e.data?.type === 'extract_result');
+  const outExtract = [...events].reverse().find((e) => e.dir === 'out' && e.data?.type === 'extract_findings');
+  const outReqId = outExtract?.data?.requestId;
+  const inExtract = outReqId
+    ? [...events]
+        .reverse()
+        .find((e) => e.dir === 'in' && e.data?.type === 'extract_result' && e.data?.requestId === outReqId)
+    : [...events].reverse().find((e) => e.dir === 'in' && e.data?.type === 'extract_result');
   if (!outExtract) {
     throw new Error(`${contextLabel}: Expected worker postMessage { type: 'extract_findings' }, but none was sent`);
   }
   if (!inExtract) {
-    throw new Error(`${contextLabel}: Expected worker { type: 'extract_result' } response, but none was received`);
+    const errEv = outReqId
+      ? [...events]
+          .reverse()
+          .find((e) => e.dir === 'in' && e.data?.type === 'error' && e.data?.requestId === outReqId)
+      : [...events].reverse().find((e) => e.dir === 'in' && e.data?.type === 'error');
+    const errSuffix = errEv?.data?.message ? ` (worker error: ${errEv.data.message})` : '';
+    throw new Error(
+      `${contextLabel}: Expected worker { type: 'extract_result' } response${outReqId ? ` for ${outReqId}` : ''}, but none was received${errSuffix}`
+    );
   }
   if (inExtract.data?.extractionMethod !== 'openjev_system_one') {
     throw new Error(

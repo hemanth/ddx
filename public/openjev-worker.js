@@ -232,10 +232,35 @@ function buildOrganChoiceBuckets(items, kb, isAntecedent = false) {
   return buckets;
 }
 
-const labelsFor = (count) => Array.from({ length: count }, (_, i) => String.fromCharCode(65 + i));
+export const labelsFor = (count) => {
+  const n = Number(count);
+  if (!Number.isInteger(n) || n < 0 || n > 20) {
+    throw new Error(`labelsFor(count) requires an integer between 0 and 20 (matching top_logprobs: 20), got ${count}`);
+  }
+  return Array.from({ length: n }, (_, i) => String.fromCharCode(65 + i));
+};
+const formatEvidenceOption = (ev) => {
+  const lbl = String(ev?.label || '').trim();
+  const q = String(ev?.question || '').trim();
+  if (!q) return lbl;
+  const lLow = lbl.toLowerCase();
+  const qLow = q.toLowerCase();
+  if (qLow.includes(lLow)) return q;
+  if (lLow.includes(qLow.replaceAll('?', ''))) return lbl;
+  return `${lbl} — ${q}`;
+};
+function chunkArray(items, chunkSize = 16) {
+  const chunks = [];
+  for (let i = 0; i < items.length; i += chunkSize) {
+    chunks.push(items.slice(i, i + chunkSize));
+  }
+  return chunks;
+}
 let engine = null;
 let loadedModelId = null;
 let activeLabelBase = null;
+let lastExtractMemo = null;
+let lastEvalMemo = null;
 
 function send(type, data = {}) {
   self.postMessage({ type, ...data });
@@ -272,6 +297,8 @@ async function loadModel(requestedModelId = DEFAULT_OPENJEV_MODEL_ID) {
     engine = null;
     loadedModelId = null;
     activeLabelBase = null;
+    lastExtractMemo = null;
+    lastEvalMemo = null;
   }
 
   if (!Object.hasOwn(OPENJEV_MODELS, requestedModelId)) {
@@ -359,19 +386,27 @@ async function runSingleDirectChoice(stateText, questionText, optionItems, syste
   const labels = labelsFor(optionItems.length);
   const optionLines = optionItems.map((item, idx) => `${labels[idx]}. ${item.description}`).join('\n');
   const grammar = `root ::= ${labels.map((l) => `"${l}"`).join(' | ')}`;
+  const baseSystem =
+    opts.systemPrompt ||
+    'Make the requested clinical decision from the supplied state and allowed options. Follow the output format exactly.';
 
-  // Put State first (for KV-cache reuse), then Question BEFORE Allowed options so compact models attend directly to the question
+  // When optionsInSystem is set, keep fixed chunk options in systemPrompt and State before Question so KV-cache spans reuse prefix
+  const systemContent = opts.optionsInSystem
+    ? `${baseSystem}\n\nAllowed options:\n${optionLines}`
+    : baseSystem;
+  const userContent = opts.optionsInSystem
+    ? `State:\n${stateText}\n\nQuestion:\n${questionText}\n\nReply with exactly one option letter from: ${labels.join(', ')}.`
+    : `State:\n${stateText}\n\nQuestion:\n${questionText}\n\nAllowed options:\n${optionLines}\n\nReply with exactly one option letter from: ${labels.join(', ')}.`;
+
   const completionReq = {
     messages: [
       {
         role: 'system',
-        content:
-          opts.systemPrompt ||
-          'Make the requested clinical decision from the supplied state and allowed options. Follow the output format exactly.'
+        content: systemContent
       },
       {
         role: 'user',
-        content: `State:\n${stateText}\n\nQuestion:\n${questionText}\n\nAllowed options:\n${optionLines}\n\nReply with exactly one option letter from: ${labels.join(', ')}.`
+        content: userContent
       }
     ],
     max_tokens: 1,
@@ -451,7 +486,7 @@ async function runGbnfJsonCompletion(systemContent, userContent, grammar, maxTok
     max_tokens: maxTokens,
     temperature: 0,
     top_p: 1,
-    repeat_penalty: extraOpts.repeat_penalty ?? 1.05,
+    repeat_penalty: extraOpts.repeat_penalty ?? 1.0,
     grammar,
     cache_prompt: extraOpts.cache_prompt ?? false,
     chat_template_kwargs: { enable_thinking: false }
@@ -470,23 +505,11 @@ function getStage2GbnfResources() {
   const antUnion = buildGbnfStringUnion(CATALOG.antecedents.map((s) => s.label));
 
   cachedStage2Grammars = {
-    symListText: CATALOG.scalarSymptoms.map((s) => s.label).join('; '),
+    symChunks: chunkArray(CATALOG.scalarSymptoms, 16),
+    antChunks: chunkArray(CATALOG.antecedents, 16),
     siteListText: activeSitePool.map((s) => s.label).join(', '),
-    antListText: CATALOG.antecedents.map((s) => s.label).join('; '),
     symUnion,
-    siteUnion,
-    symPresentOnlyGrammar: [
-      'root ::= "{" ws "\\"present\\":" ws symlist ws "}"',
-      'symlist ::= "[" ws "]" | "[" ws sym ("," ws sym)* ws "]"',
-      `sym ::= ${symUnion}`,
-      'ws ::= [ \\t\\n]*'
-    ].join('\n'),
-    antGrammar: [
-      'root ::= "{" ws "\\"antecedents\\":" ws antlist ws "}"',
-      'antlist ::= "[" ws "]" | "[" ws ant ("," ws ant)* ws "]"',
-      `ant ::= ${antUnion}`,
-      'ws ::= [ \\t\\n]*'
-    ].join('\n')
+    siteUnion
   };
   return cachedStage2Grammars;
 }
@@ -520,6 +543,146 @@ function buildPerLocationSiteGrammar(locCount, radCount, siteUnion) {
   ].join('\n');
 }
 
+export function normalizePatientAge(age) {
+  if (age === null || age === undefined || age === '' || typeof age === 'boolean') return 45;
+  const num = Number(age);
+  return Number.isFinite(num) && num >= 0 ? num : 45;
+}
+
+const NON_SENTENCE_ABBREVS = new Set([
+  'no', 'dr', 'mr', 'mrs', 'ms', 'prof', 'sr', 'jr', 'vs', 'st',
+  'fig', 'vol', 'approx', 'etc', 'e.g', 'i.e', 'pt', 'hx', 'dx', 'rx', 'tx'
+]);
+
+function normalizeDedupeKey(seg) {
+  let s = String(seg || '').trim();
+  while (s.endsWith('.') || s.endsWith(';')) {
+    s = s.slice(0, -1).trim();
+  }
+  return s;
+}
+
+function splitSentenceBoundariesSafe(text) {
+  const parts = [];
+  let start = 0;
+  let i = 0;
+  while (i < text.length - 1) {
+    if (text[i] === '.' && text[i + 1] === ' ') {
+      let wordStart = i - 1;
+      while (wordStart >= 0 && text[wordStart] !== ' ' && text[wordStart] !== '\n' && text[wordStart] !== '\t') {
+        wordStart -= 1;
+      }
+      const lastWord = text.slice(wordStart + 1, i);
+      const lastWordLower = lastWord.toLowerCase();
+      const nextChar = text[i + 2] || '';
+      const isDigitAfter = nextChar >= '0' && nextChar <= '9';
+      const isAbbrev =
+        NON_SENTENCE_ABBREVS.has(lastWordLower) ||
+        (lastWord.length > 0 && lastWord.length <= 3 && isDigitAfter) ||
+        (lastWord.length === 1 && lastWord.includes('.'));
+      if (!isAbbrev) {
+        parts.push(text.slice(start, i).trim());
+        i += 2;
+        while (i < text.length && text[i] === ' ') i += 1;
+        start = i;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (start < text.length) {
+    parts.push(text.slice(start).trim());
+  }
+  return parts.filter(Boolean);
+}
+
+export function dedupeRepeatedSentences(text) {
+  const raw = String(text || '').trim();
+  if (raw.length <= 1000) return raw;
+  const sentenceSeen = new Set();
+  const clauseSeen = new Set();
+  const outLines = [];
+
+  for (const rawLine of raw.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const sentences = splitSentenceBoundariesSafe(line);
+    const outSentences = [];
+    for (const sent of sentences) {
+      const sentKey = normalizeDedupeKey(sent);
+      if (sentKey.length >= 16) {
+        if (sentenceSeen.has(sentKey)) continue;
+        sentenceSeen.add(sentKey);
+      }
+      const clauses = sent.split('; ');
+      if (clauses.length > 1) {
+        const outClauses = [];
+        for (const clause of clauses) {
+          const cTrim = clause.trim();
+          if (!cTrim) continue;
+          const cKey = normalizeDedupeKey(cTrim);
+          if (cKey.length >= 16) {
+            if (clauseSeen.has(cKey)) continue;
+            clauseSeen.add(cKey);
+          }
+          outClauses.push(cTrim);
+        }
+        if (outClauses.length > 0) {
+          outSentences.push(outClauses.join('; '));
+        }
+      } else {
+        outSentences.push(sent);
+      }
+    }
+    if (outSentences.length > 0) {
+      outLines.push(outSentences.join('. '));
+    }
+  }
+  return outLines.join('\n');
+}
+
+export function boundNoteForContext(text, maxChars = 3200) {
+  const s = String(text || '').trim();
+  if (s.length <= maxChars) return s;
+  const headChars = Math.floor(maxChars * 0.68);
+  const tailChars = maxChars - headChars - 5;
+  return `${s.slice(0, headChars)} ... ${s.slice(-tailChars)}`;
+}
+
+export function selectStage3Candidates(candidatePresent, maxScalar = 12) {
+  const allValues = [...(candidatePresent?.values ? candidatePresent.values() : candidatePresent || [])];
+  const scalarCandidates = allValues
+    .filter((item) => item && item.baseCode !== 'E_53' && item.baseCode !== 'E_55' && item.baseCode !== 'E_57')
+    .slice(0, maxScalar);
+  const painCandidates = allValues.filter(
+    (item) => item && (item.baseCode === 'E_53' || item.baseCode === 'E_55' || item.baseCode === 'E_57')
+  );
+  return [...scalarCandidates, ...painCandidates];
+}
+
+export function buildExtractMemoKey(modelId, age, sex, cleanNarrative) {
+  const normalizedAge = normalizePatientAge(age);
+  const normalizedSex = String(sex || 'F').toUpperCase().startsWith('M') ? 'M' : 'F';
+  return `${modelId}::${normalizedAge}::${normalizedSex}::${cleanNarrative}`;
+}
+
+export function buildEvalMemoKey({
+  modelId,
+  rawVignette,
+  dedupedVignette,
+  compactState,
+  candList,
+  organSystems,
+  questions
+}) {
+  const organSysKey = Object.entries(organSystems || DDXPLUS_KB.organSystemFamilies)
+    .map(([k, v]) => `${k}:${v}`)
+    .join('|');
+  const questionsKey = questions && typeof questions === 'object' ? Object.keys(questions).join(',') : '';
+  const candKey = (candList || []).map((c) => `${c.id}:${c.bayesianPosterior ?? c.qmr_dt_posterior ?? 0}`).join(',');
+  return `${modelId}::${String(rawVignette ?? '')}::${String(dedupedVignette ?? '')}::${compactState}::${candKey}::${organSysKey}::${questionsKey}`;
+}
+
 async function extractClinicalFindings({ requestId = null, narrative = '', age = 45, sex = 'F' } = {}) {
   if (!engine || !loadedModelId) {
     throw new Error('OpenJev model is not loaded yet. Load an OpenJev model first.');
@@ -542,12 +705,28 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   }
 
   const startedAt = performance.now();
-  const noteContext = `Patient: ${Number(age) || 45}yo ${String(sex || 'F').toUpperCase().startsWith('M') ? 'M' : 'F'}\nClinical Note: ${cleanNarrative}`;
+  const normalizedAge = normalizePatientAge(age);
+  const normalizedSex = String(sex || 'F').toUpperCase().startsWith('M') ? 'M' : 'F';
+  const memoKey = buildExtractMemoKey(loadedModelId, normalizedAge, normalizedSex, cleanNarrative);
+  if (lastExtractMemo && lastExtractMemo.key === memoKey && Date.now() - lastExtractMemo.ts < 120000) {
+    const cachedResult = {
+      ...lastExtractMemo.result,
+      requestId,
+      latencyMs: Math.round(performance.now() - startedAt)
+    };
+    send('extract_result', cachedResult);
+    return cachedResult;
+  }
+
+  const dedupedText = dedupeRepeatedSentences(cleanNarrative);
+  const boundedNoteText = boundNoteForContext(dedupedText, 3200);
+  const noteContext = `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundedNoteText}`;
+  const verifyNoteContext = noteContext;
   const gbnf = getStage2GbnfResources();
 
   // Stage 1: GBNF JSON Decomposition into atomic clinical spans
   const stage1Grammar = [
-    'root ::= "{" ws "\\"present_symptoms\\":" ws strlist "," ws "\\"pain_locations\\":" ws strlist "," ws "\\"pain_radiations\\":" ws strlist "," ws "\\"denied_findings\\":" ws strlist "," ws "\\"antecedents\\":" ws strlist ws "}"',
+    'root ::= "{" ws "\\"present_symptoms\\":" ws strlist "," ws "\\"pain_locations\\":" ws strlist "," ws "\\"pain_radiations\\":" ws strlist "," ws "\\"antecedents\\":" ws strlist "," ws "\\"exposures_or_triggers\\":" ws strlist "," ws "\\"denied_findings\\":" ws strlist ws "}"',
     'strlist ::= "[" ws "]" | "[" ws string ("," ws string)* ws "]"',
     'string ::= "\\"" char* "\\""',
     'char ::= [^"\\\\\\x7F\\x00-\\x1F]',
@@ -559,15 +738,16 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     pain_locations: [],
     pain_radiations: [],
     denied_findings: [],
-    antecedents: []
+    antecedents: [],
+    exposures_or_triggers: []
   };
 
   try {
     const s1 = await runGbnfJsonCompletion(
-      'You are a clinical NLP extraction engine. Decompose every finding in the patient note into concise atomic clinical phrases in strict JSON.',
-      `${noteContext}\n\nExtract JSON arrays:\n- present_symptoms: every affirmed current symptom or complaint (both pain and non-pain symptoms)\n- pain_locations: anatomical body parts where pain is felt (empty [] if no pain)\n- pain_radiations: body parts where pain radiates (empty [] if none)\n- denied_findings: ONLY explicitly denied/negated symptoms (empty [] if none)\n- antecedents: ONLY past medical history, chronic conditions, smoking, or exposures (empty [] if none)`,
+      'You are a clinical NLP extraction engine. Decompose every finding in the patient note into concise, deduplicated atomic clinical phrases in strict JSON (do not repeat identical phrases).',
+      `${noteContext}\n\nExtract JSON arrays:\n- present_symptoms: every affirmed current symptom or complaint (both pain and non-pain symptoms)\n- pain_locations: anatomical body parts where pain or physical discomfort is felt ([] if none)\n- pain_radiations: body parts where pain radiates ([] if none)\n- antecedents: chronic conditions, past medical history, known allergies, smoking, or travel ([] if none)\n- exposures_or_triggers: any recent food/substance ingested, allergen contact, medication, or trigger right before symptom onset ([] if none)\n- denied_findings: every symptom explicitly denied, absent, or negated in the note, such as "denies X", "no X", or "without X" ([] if none)`,
       stage1Grammar,
-      180
+      260
     );
     if (s1?.parsed && typeof s1.parsed === 'object') {
       decomposed = {
@@ -575,22 +755,29 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         pain_locations: Array.isArray(s1.parsed.pain_locations) ? s1.parsed.pain_locations : [],
         pain_radiations: Array.isArray(s1.parsed.pain_radiations) ? s1.parsed.pain_radiations : [],
         denied_findings: Array.isArray(s1.parsed.denied_findings) ? s1.parsed.denied_findings : [],
-        antecedents: Array.isArray(s1.parsed.antecedents) ? s1.parsed.antecedents : []
+        antecedents: Array.isArray(s1.parsed.antecedents) ? s1.parsed.antecedents : [],
+        exposures_or_triggers: Array.isArray(s1.parsed.exposures_or_triggers) ? s1.parsed.exposures_or_triggers : []
       };
     }
   } catch (err) {
     console.warn('[openjev] Stage 1 error:', err?.message || err);
     decomposed = {
-      present_symptoms: [cleanNarrative],
+      present_symptoms: [boundedNoteText],
       pain_locations: [],
       pain_radiations: [],
       denied_findings: [],
-      antecedents: []
+      antecedents: [],
+      exposures_or_triggers: []
     };
   }
 
-  if (decomposed.present_symptoms.length === 0 && decomposed.pain_locations.length === 0 && decomposed.denied_findings.length === 0) {
-    decomposed.present_symptoms = [cleanNarrative];
+  if (
+    decomposed.present_symptoms.length === 0 &&
+    decomposed.pain_locations.length === 0 &&
+    decomposed.denied_findings.length === 0 &&
+    decomposed.exposures_or_triggers.length === 0
+  ) {
+    decomposed.present_symptoms = [boundedNoteText];
   }
 
   const gatePrompt = 'Answer strictly A or B based only on what is explicitly written in the clinical note.';
@@ -598,64 +785,140 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   const candidateAbsent = new Map();
   const candidateAntecedents = new Map();
 
-  // Stage 2A: Separated GBNF KB-Enum Grounding for Scalar Symptoms (Present then Absent, sharing system KV-cache)
-  const symSystemPrompt = `You are a clinical ontology mapper. Select ONLY exact matching labels from the allowed DDXPlus symptom list below in valid JSON.\n\nAllowed DDXPlus symptom labels:\n${gbnf.symListText}`;
-  if (decomposed.present_symptoms.length > 0) {
+  // Stage 2A: Exhaustive 6-chunk 1-token choice() grounding (<=16 items + NONE <= top_logprobs: 20)
+  // Running all 6 symChunks directly avoids any coarse-router misses on E_151/E_181/E_14/E_220,
+  // while keeping posSpans + negSpans in the same chunk loop builds each chunk's systemPrompt KV cache only once.
+  const posSpans = decomposed.present_symptoms.slice(0, 8);
+  const negSpans = decomposed.denied_findings.slice(0, 6);
+  const antSpans = decomposed.antecedents.slice(0, 6);
+  const triggerSpans = decomposed.exposures_or_triggers.slice(0, 4);
+  const isFallbackFullNote = posSpans.length === 1 && (posSpans[0] === cleanNarrative || posSpans[0] === boundedNoteText);
+
+  const buildRouterOpts = (chunks, noneDesc) => [
+    ...chunks.map((ch, idx) => ({
+      key: String(idx),
+      description: ch.map((ev) => ev.question || ev.label).join('; ')
+    })),
+    { key: 'NONE', description: noneDesc }
+  ];
+
+  const selectTopChunks = (routerProbs, numChunks, minTop = 1, maxTop = 2) => {
+    const ranked = Array.from({ length: numChunks }, (_, idx) => ({
+      idx,
+      prob: routerProbs[String(idx)] ?? 0
+    })).sort((a, b) => b.prob - a.prob);
+    if (ranked.length <= minTop) return ranked.map((r) => r.idx);
+    const k = ranked[0].prob >= 0.65 ? minTop : maxTop;
+    return ranked.slice(0, k).map((r) => r.idx);
+  };
+
+  const symChunkSystemPrompt =
+    'You are a clinical ontology mapper. Match the target clinical phrase (ignoring negation words like "no" or "denies") to the single best matching DDXPlus option below, or choose NONE if no option matches that specific phrase.';
+
+  const posPrimaryBySpan = posSpans.map(() => []);
+  const posRunnerUpBySpan = posSpans.map(() => []);
+  const negPrimaryBySpan = negSpans.map(() => []);
+  const negRunnerUpBySpan = negSpans.map(() => []);
+
+  if (posSpans.length > 0 || negSpans.length > 0) {
     try {
-      const s2aPresent = await runGbnfJsonCompletion(
-        symSystemPrompt,
-        `Affirmed present symptom spans: ${JSON.stringify(decomposed.present_symptoms)}\n\nMap ONLY the affirmed present symptom spans above to their exact matching DDXPlus label(s) in "present" (at most 6 items). If pain is present, include "Presenting pain symptom" (and any matching specific pain syndrome).`,
-        gbnf.symPresentOnlyGrammar,
-        120,
-        { cache_prompt: true }
-      );
-      for (const lbl of new Set(s2aPresent?.parsed?.present || [])) {
-        const meta = CATALOG.symByLabel.get(lbl);
-        if (meta && !candidatePresent.has(meta.code)) {
-          candidatePresent.set(meta.code, {
-            code: meta.code,
-            baseCode: meta.code,
-            label: meta.label,
-            span: decomposed.present_symptoms.join('; ') || cleanNarrative,
-            source: 'system_one'
-          });
+      for (let ci = 0; ci < gbnf.symChunks.length; ci += 1) {
+        const chunk = gbnf.symChunks[ci];
+        const chunkOptions = [
+          ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
+          { key: 'NONE', description: 'None of the above match this phrase' }
+        ];
+        for (let si = 0; si < posSpans.length; si += 1) {
+          const spanPhrase = posSpans[si];
+          const res = await runSingleDirectChoice(
+            'Task: Map one isolated affirmed symptom/exposure phrase to the best matching DDXPlus option.',
+            `Affirmed phrase: ${JSON.stringify(spanPhrase)}\nSelect the single best matching DDXPlus option (or NONE).`,
+            chunkOptions,
+            { systemPrompt: symChunkSystemPrompt, optionsInSystem: true, cachePrompt: true }
+          );
+          const noneProb = res.probabilities.NONE ?? 0;
+          const ranked = chunk
+            .map((ev) => ({ code: ev.code, prob: res.probabilities[ev.code] ?? 0, span: spanPhrase, chunkIdx: ci }))
+            .filter((x) => x.prob > noneProb && x.prob >= 0.04)
+            .sort((a, b) => b.prob - a.prob);
+          if (ranked[0] && ranked[0].prob >= 0.25) posPrimaryBySpan[si].push(ranked[0]);
+          if (ranked[1]) posRunnerUpBySpan[si].push(ranked[1]);
+        }
+        for (let si = 0; si < negSpans.length; si += 1) {
+          const spanPhrase = negSpans[si];
+          const res = await runSingleDirectChoice(
+            'Task: Map one isolated denied/ruled-out symptom phrase (ignoring negation words) to the DDXPlus concept being denied.',
+            `Denied symptom explicitly ruled out: ${JSON.stringify(spanPhrase)}\nWhich DDXPlus concept is being denied/ruled out (or NONE)?`,
+            chunkOptions,
+            { systemPrompt: symChunkSystemPrompt, optionsInSystem: true, cachePrompt: true }
+          );
+          const noneProb = res.probabilities.NONE ?? 0;
+          const ranked = chunk
+            .map((ev) => ({ code: ev.code, prob: res.probabilities[ev.code] ?? 0, span: spanPhrase, chunkIdx: ci }))
+            .filter((x) => x.prob > noneProb && x.prob >= 0.04)
+            .sort((a, b) => b.prob - a.prob);
+          if (ranked[0] && ranked[0].prob >= 0.25) negPrimaryBySpan[si].push(ranked[0]);
+          if (ranked[1]) negRunnerUpBySpan[si].push(ranked[1]);
         }
       }
-    } catch (err) {
-      console.warn('[openjev] Stage 2A-Present error:', err?.message || err);
-    }
-  }
 
-  if (decomposed.denied_findings.length > 0) {
-    const deniedSpans = decomposed.denied_findings.slice(0, 6);
-    const denGrammar = buildPerSpanArrayGrammar('den', deniedSpans.length, gbnf.symUnion, 'sym');
-    const denLines = deniedSpans.map((p, idx) => `- den_${idx} (${JSON.stringify(p)})`).join('\n');
-    try {
-      const s2aAbsent = await runGbnfJsonCompletion(
-        symSystemPrompt,
-        `Map EACH denied/negated symptom span below to 1 matching DDXPlus label (or [] if none match):\n${denLines}`,
-        denGrammar,
-        140,
-        { cache_prompt: true }
-      );
-      for (let i = 0; i < deniedSpans.length; i += 1) {
-        const spanPhrase = deniedSpans[i];
-        const picked = Array.isArray(s2aAbsent?.parsed?.[`den_${i}`]) ? s2aAbsent.parsed[`den_${i}`] : [];
-        for (const lbl of new Set(picked)) {
-          const meta = CATALOG.symByLabel.get(lbl);
-          if (meta && !candidatePresent.has(meta.code) && !candidateAbsent.has(meta.code)) {
+      for (let si = 0; si < posSpans.length; si += 1) {
+        const matches = posPrimaryBySpan[si].sort((a, b) => b.prob - a.prob);
+        if (matches.length === 0) continue;
+        const selected = isFallbackFullNote
+          ? matches.slice(0, 6)
+          : matches[0].code === 'E_53' && matches[1] && matches[1].prob >= 0.35
+            ? [matches[0], matches[1]]
+            : matches[1] && matches[1].prob >= 0.5
+              ? [matches[0], matches[1]]
+              : [matches[0]];
+        for (const m of selected) {
+          const meta = DDXPLUS_KB.evidences[m.code];
+          if (meta) {
+            if (!candidatePresent.has(meta.code)) {
+              candidatePresent.set(meta.code, {
+                code: meta.code,
+                baseCode: meta.code,
+                label: meta.label,
+                span: m.span,
+                spanProb: m.prob,
+                spanIndices: new Set([si]),
+                source: 'system_one'
+              });
+            } else {
+              const existing = candidatePresent.get(meta.code);
+              if (meta.code === 'E_53') {
+                existing.spanIndices?.add(si);
+              } else if (m.prob > (existing.spanProb ?? -1)) {
+                existing.span = m.span;
+                existing.spanProb = m.prob;
+                existing.spanIndices = new Set([si]);
+              }
+            }
+          }
+        }
+      }
+
+      for (let si = 0; si < negSpans.length; si += 1) {
+        const matches = negPrimaryBySpan[si].sort((a, b) => b.prob - a.prob);
+        if (matches.length === 0) continue;
+        const selected = matches[1] && matches[1].prob >= 0.7 ? [matches[0], matches[1]] : [matches[0]];
+        for (const m of selected) {
+          const meta = DDXPLUS_KB.evidences[m.code];
+          if (meta && !candidateAbsent.has(meta.code)) {
             candidateAbsent.set(meta.code, {
               code: meta.code,
               baseCode: meta.code,
               label: meta.label,
-              span: spanPhrase,
+              span: m.span,
+              spanIdx: si,
               source: 'system_one'
             });
           }
         }
       }
     } catch (err) {
-      console.warn('[openjev] Stage 2A-Absent error:', err?.message || err);
+      console.warn('[openjev] Stage 2A error:', err?.message || err);
     }
   }
 
@@ -670,10 +933,10 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   if (!hasPainSignal && decomposed.present_symptoms.length > 0) {
     const painGate = await runSingleDirectChoice(
       noteContext,
-      'Does the clinical note describe localized physical pain, ache, or soreness in any anatomical body part?',
+      'Does the clinical note describe localized physical pain, ache, discomfort, or soreness in any anatomical body part?',
       [
-        { key: 'yes', description: 'Yes · physical pain or ache in a body location is described' },
-        { key: 'no', description: 'No · no localized physical pain is described' }
+        { key: 'yes', description: 'Yes · physical pain, ache, or discomfort in a body location is described' },
+        { key: 'no', description: 'No · no localized physical pain or discomfort is described' }
       ],
       { systemPrompt: gatePrompt, cachePrompt: true }
     );
@@ -686,7 +949,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         code: 'E_53',
         baseCode: 'E_53',
         label: DDXPLUS_KB.evidences.E_53.label,
-        span: decomposed.pain_locations.join('; ') || decomposed.present_symptoms.join('; ') || cleanNarrative,
+        span: decomposed.pain_locations.join('; ') || decomposed.present_symptoms.join('; ') || boundedNoteText,
         source: 'system_one'
       });
     }
@@ -699,7 +962,11 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     const siteGrammar = buildPerLocationSiteGrammar(locationPhrases.length, hasRad ? decomposed.pain_radiations.length : 0, gbnf.siteUnion);
     const locLines = locationPhrases.map((p, idx) => `- loc_${idx} (${JSON.stringify(p)})`).join('\n');
     const radLine = hasRad ? `\n- radiations (${JSON.stringify(decomposed.pain_radiations)})` : '';
-    const sitePrompt = `${noteContext}\n\nMap each pain location to 1-2 matching anatomical labels from the allowed DDXPlus anatomical site list below:\n${locLines}${radLine}\n\nClinical anatomy convention: trunk/back pain corresponds to thoracic spine, posterior chest wall, or scapula (not head/neck unless head/neck pain is stated); abdominal pain corresponds to belly, flank, epigastric, hypochondrium, or iliac fossa.\n\nAllowed DDXPlus anatomical sites:\n${gbnf.siteListText}`;
+    const siteNoteContext =
+      boundedNoteText.length > 1400
+        ? `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundedNoteText.slice(0, 900)} ... ${boundedNoteText.slice(-300)}`
+        : verifyNoteContext;
+    const sitePrompt = `${siteNoteContext}\n\nMap each pain location to 1-2 matching anatomical labels from the allowed DDXPlus anatomical site list below:\n${locLines}${radLine}\n\nClinical anatomy convention: trunk/back pain corresponds to thoracic spine, posterior chest wall, or scapula (not head/neck unless head/neck pain is stated); abdominal pain corresponds to belly, flank, epigastric, hypochondrium, or iliac fossa.\n\nAllowed DDXPlus anatomical sites:\n${gbnf.siteListText}`;
 
     try {
       const s2b = await runGbnfJsonCompletion(
@@ -741,23 +1008,116 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     }
   }
 
-  // Stage 2C: Single GBNF KB-Enum Grounding for Antecedents (only when antecedents exist)
-  if (decomposed.antecedents.length > 0) {
+  // Stage 2C: Coarse-to-Fine 1-token choice() grounding for Antecedents (ev.label router -> Top-2 chunks, fallback to remaining if unmapped)
+  if (antSpans.length > 0) {
+    const antRouterOpts = [
+      ...gbnf.antChunks.map((ch, idx) => ({
+        key: String(idx),
+        description: ch.map((ev) => ev.label).join('; ')
+      })),
+      { key: 'NONE', description: 'None of these medical history groups match' }
+    ];
+    const antRouterPrompt =
+      'You are a clinical medical-history router. Select which antecedent group contains the best DDXPlus match for the target phrase, or NONE if none match.';
+    const antSystemPrompt =
+      'You are a clinical medical-history mapper. Match the target medical history, chronic condition, risk factor, or exposure phrase to the single best matching DDXPlus antecedent option below, or choose NONE if no option matches.';
+    const antPrimaryBySpan = antSpans.map(() => []);
+    const antCheckedBySpan = antSpans.map(() => new Set());
     try {
-      const s2c = await runGbnfJsonCompletion(
-        'You are a clinical medical-history mapper. Select ONLY exact matching labels from the provided DDXPlus antecedent list in valid JSON.',
-        `${noteContext}\n\nDocumented medical history / risk factor spans: ${JSON.stringify(decomposed.antecedents)}\n\nMap EVERY documented history/risk factor span above to its exact matching label from the allowed DDXPlus antecedent list below (at most 6 items).\n\nAllowed DDXPlus antecedent labels:\n${gbnf.antListText}`,
-        gbnf.antGrammar,
-        160
-      );
-      for (const lbl of new Set(s2c?.parsed?.antecedents || [])) {
-        const meta = CATALOG.antByLabel.get(lbl);
+      const antChunkAssignments = new Map();
+      for (let si = 0; si < antSpans.length; si += 1) {
+        const rRes = await runSingleDirectChoice(
+          'Task: Route one medical history / risk factor phrase to the matching DDXPlus antecedent group.',
+          `Target phrase: ${JSON.stringify(antSpans[si])}\nWhich antecedent group contains the matching concept?`,
+          antRouterOpts,
+          { systemPrompt: antRouterPrompt, optionsInSystem: true, cachePrompt: true }
+        );
+        for (const ci of selectTopChunks(rRes.probabilities, gbnf.antChunks.length, 1, 2)) {
+          if (!antChunkAssignments.has(ci)) antChunkAssignments.set(ci, []);
+          antChunkAssignments.get(ci).push(si);
+          antCheckedBySpan[si].add(ci);
+        }
+      }
+      for (let ci = 0; ci < gbnf.antChunks.length; ci += 1) {
+        const sis = antChunkAssignments.get(ci) || [];
+        if (sis.length === 0) continue;
+        const chunk = gbnf.antChunks[ci];
+        const chunkOptions = [
+          ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
+          { key: 'NONE', description: 'None of the above match this medical history phrase' }
+        ];
+        for (const si of sis) {
+          const spanPhrase = antSpans[si];
+          const res = await runSingleDirectChoice(
+            'Task: Map one isolated medical history / risk factor phrase to the best matching DDXPlus antecedent option.',
+            `Target medical history / risk factor phrase: ${JSON.stringify(spanPhrase)}\nSelect the best matching DDXPlus antecedent option (or NONE).`,
+            chunkOptions,
+            { systemPrompt: antSystemPrompt, optionsInSystem: true, cachePrompt: true }
+          );
+          const noneProb = res.probabilities.NONE ?? 0;
+          let bestCode = null;
+          let bestProb = -1;
+          for (const ev of chunk) {
+            const p = res.probabilities[ev.code] ?? 0;
+            if (p > bestProb) {
+              bestProb = p;
+              bestCode = ev.code;
+            }
+          }
+          if (bestCode && bestProb > noneProb && bestProb >= 0.25) {
+            antPrimaryBySpan[si].push({ code: bestCode, prob: bestProb, span: spanPhrase });
+          }
+        }
+      }
+
+      // Fallback to remaining antChunks only for any antecedent span that got zero match in Top-2
+      const unmappedAntSIs = antSpans.map((_, si) => si).filter((si) => antPrimaryBySpan[si].length === 0);
+      if (unmappedAntSIs.length > 0) {
+        for (let ci = 0; ci < gbnf.antChunks.length; ci += 1) {
+          const sis = unmappedAntSIs.filter((si) => !antCheckedBySpan[si].has(ci));
+          if (sis.length === 0) continue;
+          const chunk = gbnf.antChunks[ci];
+          const chunkOptions = [
+            ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
+            { key: 'NONE', description: 'None of the above match this medical history phrase' }
+          ];
+          for (const si of sis) {
+            const spanPhrase = antSpans[si];
+            const res = await runSingleDirectChoice(
+              'Task: Map one isolated medical history / risk factor phrase to the best matching DDXPlus antecedent option.',
+              `Target medical history / risk factor phrase: ${JSON.stringify(spanPhrase)}\nSelect the best matching DDXPlus antecedent option (or NONE).`,
+              chunkOptions,
+              { systemPrompt: antSystemPrompt, optionsInSystem: true, cachePrompt: true }
+            );
+            const noneProb = res.probabilities.NONE ?? 0;
+            let bestCode = null;
+            let bestProb = -1;
+            for (const ev of chunk) {
+              const p = res.probabilities[ev.code] ?? 0;
+              if (p > bestProb) {
+                bestProb = p;
+                bestCode = ev.code;
+              }
+            }
+            if (bestCode && bestProb > noneProb && bestProb >= 0.25) {
+              antPrimaryBySpan[si].push({ code: bestCode, prob: bestProb, span: spanPhrase });
+            }
+          }
+        }
+      }
+
+      for (let si = 0; si < antSpans.length; si += 1) {
+        const matches = antPrimaryBySpan[si].sort((a, b) => b.prob - a.prob);
+        if (matches.length === 0) continue;
+        const m = matches[0];
+        const meta = DDXPLUS_KB.evidences[m.code];
         if (meta && !candidateAntecedents.has(meta.code)) {
           candidateAntecedents.set(meta.code, {
             code: meta.code,
             baseCode: meta.code,
             label: meta.label,
-            span: decomposed.antecedents.join('; '),
+            span: m.span,
+            spanIdx: si,
             source: 'system_one'
           });
         }
@@ -767,39 +1127,166 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     }
   }
 
-  // Lightweight 1-token noul() verification ONLY for scalar non-pain symptoms (skip E_53 / E_55 / E_57 which were per-span GBNF grounded)
-  const verifyPrompt = 'Verify whether the clinical note explicitly mentions or clearly indicates the stated symptom. Answer strictly A or B.';
-  const present = [];
-  for (const item of [...candidatePresent.values()].slice(0, 12)) {
-    if (item.baseCode === 'E_53' || item.baseCode === 'E_55' || item.baseCode === 'E_57') {
-      present.push({
-        ...item,
-        confidence: item.baseCode === 'E_53' ? 0.92 : 0.88
-      });
-      continue;
-    }
+  // Stage 3: 1-token noul() verification including DDXPLUS_KB ev.question + label + runner-up/context rescue
+  const verifyPresentPrompt =
+    'Verify whether the clinical note explicitly states or clearly indicates the specified symptom or exposure (even using everyday phrasing). Answer strictly A or B.';
+  const verifyNoulItem = async (item, sysPrompt, questionPrefix, allowLabelFallback = false) => {
+    const qText = DDXPLUS_KB.evidences[item.code]?.question || '';
+    const descText = qText || `"${item.label}"`;
     const check = await runSingleDirectChoice(
-      noteContext,
-      `Does the clinical note state or clearly indicate that "${item.label}" is present?`,
+      verifyNoteContext,
+      `${questionPrefix}: ${descText}`,
       [
         { key: 'yes', description: 'Yes · supported by the clinical note' },
-        { key: 'no', description: 'No · not stated in the clinical note' }
+        { key: 'no', description: 'No · not supported by the clinical note' }
       ],
-      { systemPrompt: verifyPrompt, cachePrompt: true }
+      { systemPrompt: sysPrompt, optionsInSystem: true, cachePrompt: true }
     );
-    const confidence = Number((check.probabilities.yes ?? 0.5).toFixed(3));
+    const qConf = Number((check.probabilities.yes ?? 0.5).toFixed(3));
+    if (qConf >= 0.45 || !qText || qText === item.label || (!allowLabelFallback && qConf < 0.08)) {
+      return qConf;
+    }
+    // Secondary check using clinical label when medical terminology (e.g. "Hemoptysis", "Skin rash") differs from lay question phrasing
+    const lblCheck = await runSingleDirectChoice(
+      verifyNoteContext,
+      `${questionPrefix} "${item.label}" (${qText}) for this patient?`,
+      [
+        { key: 'yes', description: 'Yes · supported by the clinical note' },
+        { key: 'no', description: 'No · not supported by the clinical note' }
+      ],
+      { systemPrompt: sysPrompt, optionsInSystem: true, cachePrompt: true }
+    );
+    const lblConf = Number((lblCheck.probabilities.yes ?? 0.5).toFixed(3));
+    return Math.max(qConf, lblConf);
+  };
+
+  const present = [];
+  const verifiedPosSpanIndices = new Set();
+  for (const item of selectStage3Candidates(candidatePresent, 12)) {
+    const { spanIndices, spanProb: _omitProb, ...cleanItem } = item;
+    if (item.baseCode === 'E_53' || item.baseCode === 'E_55' || item.baseCode === 'E_57') {
+      present.push({
+        ...cleanItem,
+        confidence: item.baseCode === 'E_53' ? 0.92 : 0.88
+      });
+      if (spanIndices) spanIndices.forEach((si) => verifiedPosSpanIndices.add(si));
+      continue;
+    }
+    const confidence = await verifyNoulItem(cleanItem, verifyPresentPrompt, 'Does the clinical note state or clearly indicate');
     if (confidence >= 0.45) {
-      present.push({ ...item, confidence });
+      present.push({ ...cleanItem, confidence });
+      if (spanIndices) spanIndices.forEach((si) => verifiedPosSpanIndices.add(si));
     }
   }
-  const absent = [...candidateAbsent.values()].slice(0, 8).map((item) => ({
-    ...item,
-    confidence: 0.9
-  }));
-  const antecedents = [...candidateAntecedents.values()].slice(0, 8).map((item) => ({
-    ...item,
-    confidence: 0.9
-  }));
+
+  // Runner-up rescue for any non-pain present span whose primary candidates failed noul()
+  for (let si = 0; si < posSpans.length; si += 1) {
+    if (verifiedPosSpanIndices.has(si)) continue;
+    const runners = posRunnerUpBySpan[si].sort((a, b) => b.prob - a.prob).slice(0, 6);
+    for (const r of runners) {
+      const meta = DDXPLUS_KB.evidences[r.code];
+      if (!meta || present.some((p) => p.code === meta.code)) continue;
+      const confidence = await verifyNoulItem(
+        { code: meta.code, label: meta.label },
+        verifyPresentPrompt,
+        'Does the clinical note state or clearly indicate'
+      );
+      if (confidence >= 0.45) {
+        present.push({
+          code: meta.code,
+          baseCode: meta.code,
+          label: meta.label,
+          span: r.span,
+          source: 'system_one',
+          confidence
+        });
+        verifiedPosSpanIndices.add(si);
+        break;
+      }
+    }
+  }
+
+  const verifyAbsentPrompt =
+    'Verify whether the clinical note explicitly denies or rules out the specified symptom. Answer strictly A or B.';
+  const absent = [];
+  for (const item of [...candidateAbsent.values()].slice(0, 8)) {
+    if (present.some((p) => p.code === item.code)) continue;
+    const confidence = await verifyNoulItem(item, verifyAbsentPrompt, 'Does the clinical note explicitly deny or rule out', true);
+    if (confidence >= 0.45) {
+      absent.push({ ...item, confidence });
+    }
+  }
+
+  const antecedents = [];
+  const verifiedAntSpanIndices = new Set();
+  for (const item of [...candidateAntecedents.values()].slice(0, 8)) {
+    const confidence = await verifyNoulItem(item, verifyPresentPrompt, 'Does the clinical note state or clearly indicate');
+    if (confidence >= 0.45) {
+      antecedents.push({ ...item, confidence });
+      if (Number.isInteger(item.spanIdx)) verifiedAntSpanIndices.add(item.spanIdx);
+    }
+  }
+
+  // Context-disambiguated grounding for Stage 1 exposures_or_triggers + any unmapped antecedent span
+  const contextTriggers = [
+    ...triggerSpans.map((phrase) => ({ phrase, isAntecedentFallback: false })),
+    ...antSpans.filter((_, si) => !verifiedAntSpanIndices.has(si)).map((phrase) => ({ phrase, isAntecedentFallback: true }))
+  ];
+  if (contextTriggers.length > 0) {
+    const triggerNoteContext =
+      boundedNoteText.length > 900
+        ? `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundedNoteText.slice(0, 600)} ... ${boundedNoteText.slice(-250)}`
+        : verifyNoteContext;
+    const symRouterOpts = buildRouterOpts(gbnf.symChunks, 'None of these symptom groups match');
+    const symRouterPrompt =
+      'You are a clinical ontology router. Select which symptom group contains the best DDXPlus match for the target clinical phrase, or NONE if none match.';
+    for (const { phrase } of contextTriggers) {
+      const rRes = await runSingleDirectChoice(
+        triggerNoteContext,
+        `Exposure or trigger phrase in note: ${JSON.stringify(phrase)}\nWhich symptom/exposure group could this correspond to?`,
+        symRouterOpts,
+        { systemPrompt: symRouterPrompt, optionsInSystem: true, cachePrompt: true }
+      );
+      for (const ci of selectTopChunks(rRes.probabilities, gbnf.symChunks.length, 3, 3)) {
+        const chunk = gbnf.symChunks[ci];
+        const chunkOptions = [
+          ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
+          { key: 'NONE', description: 'None of the above match this phrase' }
+        ];
+        const res = await runSingleDirectChoice(
+          triggerNoteContext,
+          `Exposure/trigger phrase in context of note: ${JSON.stringify(phrase)}\nSelect the best matching DDXPlus option (or NONE).`,
+          chunkOptions,
+          { systemPrompt: symChunkSystemPrompt, optionsInSystem: true, cachePrompt: true }
+        );
+        const noneProb = res.probabilities.NONE ?? 0;
+        const top = chunk
+          .map((ev) => ({ code: ev.code, prob: res.probabilities[ev.code] ?? 0 }))
+          .sort((a, b) => b.prob - a.prob)[0];
+        if (top && top.prob > noneProb && top.prob >= 0.2) {
+          const meta = DDXPLUS_KB.evidences[top.code];
+          if (meta && !present.some((p) => p.code === meta.code) && !absent.some((a) => a.code === meta.code)) {
+            const confidence = await verifyNoulItem(
+              { code: meta.code, label: meta.label },
+              verifyPresentPrompt,
+              'Does the clinical note state or clearly indicate'
+            );
+            if (confidence >= 0.45) {
+              present.push({
+                code: meta.code,
+                baseCode: meta.code,
+                label: meta.label,
+                span: phrase,
+                source: 'system_one',
+                confidence
+              });
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
 
   // Ensure E_53 is retained whenever any pain site/radiation is present
   if (present.some((p) => p.baseCode === 'E_55' || p.baseCode === 'E_57') && !present.some((p) => p.code === 'E_53')) {
@@ -824,18 +1311,25 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     extractionMethod: 'openjev_system_one',
     latencyMs
   };
+  lastExtractMemo = { key: memoKey, ts: Date.now(), result };
   send('extract_result', result);
   return result;
 }
 
-async function evaluateClinicalState({ requestId = null, state, candidates, organSystems }) {
+async function evaluateClinicalState({ requestId = null, state, candidates, organSystems, questions }) {
   if (!engine || !loadedModelId) {
     throw new Error('OpenJev model is not loaded yet. Click "Load OpenJev Model" first.');
   }
 
   const startedAt = performance.now();
+  const rawVignette = state?.case_metadata?.clinical_vignette || state?.clinical_vignette || null;
+  const dedupedVignette = typeof rawVignette === 'string' ? dedupeRepeatedSentences(rawVignette) : rawVignette;
+  const boundedVignette =
+    typeof dedupedVignette === 'string' && dedupedVignette.length > 800
+      ? `${dedupedVignette.slice(0, 600)} ... ${dedupedVignette.slice(-200)}`
+      : dedupedVignette;
   const compactState = JSON.stringify({
-    clinical_vignette: state?.case_metadata?.clinical_vignette || state?.clinical_vignette || null,
+    clinical_vignette: boundedVignette,
     patient_demographics: state?.patient_demographics,
     presenting_symptoms_by_information_content: state?.presenting_symptoms_by_information_content?.slice(0, 8),
     pertinent_negatives_denied: (state?.pertinent_negatives_denied || []).slice(0, 8),
@@ -849,10 +1343,37 @@ async function evaluateClinicalState({ requestId = null, state, candidates, orga
           redFlags: state.clinical_decision_rules.redFlags
         }
       : null,
-    qmr_dt_candidate_shortlist: state?.qmr_dt_candidate_shortlist?.slice(0, 6)
+    qmr_dt_candidate_shortlist: (state?.qmr_dt_candidate_shortlist || [])
+      .slice(0, 6)
+      .map(({ id, name, icd10, organSystem, bayesianPosterior, ddxSeverity }) => ({
+        id,
+        name,
+        icd10,
+        organSystem,
+        bayesianPosterior,
+        ddxSeverity
+      }))
   });
 
   const candList = (candidates && candidates.length ? candidates : state?.qmr_dt_candidate_shortlist || DDXPLUS_KB.conditions).slice(0, 12);
+  const evalMemoKey = buildEvalMemoKey({
+    modelId: loadedModelId,
+    rawVignette,
+    dedupedVignette,
+    compactState,
+    candList,
+    organSystems,
+    questions
+  });
+  if (lastEvalMemo && lastEvalMemo.key === evalMemoKey && Date.now() - lastEvalMemo.ts < 120000) {
+    const cachedEval = {
+      ...lastEvalMemo.result,
+      requestId,
+      latencyMs: Math.round(performance.now() - startedAt)
+    };
+    send('evaluated', cachedEval);
+    return cachedEval;
+  }
 
   // 1. primary_diagnosis (choice)
   const diagOptions = candList.map((c) => ({
@@ -1034,29 +1555,34 @@ async function evaluateClinicalState({ requestId = null, state, candidates, orga
     }
   };
 
+  lastEvalMemo = { key: evalMemoKey, ts: Date.now(), result: payloadOut };
   send('evaluated', payloadOut);
   return payloadOut;
 }
 
 if (typeof self !== 'undefined' && typeof self.addEventListener === 'function') {
-  self.addEventListener('message', async ({ data }) => {
+  let workerMessageQueue = Promise.resolve();
+  self.addEventListener('message', ({ data }) => {
     const requestId = data?.requestId ?? null;
-    try {
-      if (data.type === 'load') {
-        await loadModel(data.modelId);
-      } else if (data.type === 'extract_findings') {
-        await extractClinicalFindings(data);
-      } else if (data.type === 'evaluate') {
-        const evalPayload = data.payload || data;
-        await evaluateClinicalState({
-          requestId,
-          state: evalPayload.state,
-          candidates: evalPayload.candidates,
-          organSystems: evalPayload.organSystems
-        });
+    workerMessageQueue = workerMessageQueue.then(async () => {
+      try {
+        if (data.type === 'load') {
+          await loadModel(data.modelId);
+        } else if (data.type === 'extract_findings') {
+          await extractClinicalFindings(data);
+        } else if (data.type === 'evaluate') {
+          const evalPayload = data.payload || data;
+          await evaluateClinicalState({
+            requestId,
+            state: evalPayload.state,
+            candidates: evalPayload.candidates,
+            organSystems: evalPayload.organSystems,
+            questions: evalPayload.questions
+          });
+        }
+      } catch (err) {
+        send('error', { requestId, message: err?.message || String(err) });
       }
-    } catch (err) {
-      send('error', { requestId, message: err?.message || String(err) });
-    }
+    });
   });
 }

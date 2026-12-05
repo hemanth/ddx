@@ -1653,6 +1653,13 @@ export function normalizePatientFeatures({
     const base = parsed.raw.split('_@_')[0];
     if (!base || !EVIDENCES_CATALOG[base]) continue;
     if (absentBaseSet.has(base)) continue;
+    if (
+      (PAIN_CHILD_BASES.has(base) && absentBaseSet.has('E_53')) ||
+      (RASH_CHILD_BASES.has(base) && absentBaseSet.has('E_129')) ||
+      (EDEMA_CHILD_BASES.has(base) && absentBaseSet.has('E_151'))
+    ) {
+      continue;
+    }
     if (parsed.raw === 'E_204_@_V_10') {
       clearBaseTokens('E_204');
       clearedScalarBases.add('E_204');
@@ -1667,11 +1674,22 @@ export function normalizePatientFeatures({
     if (parsed.raw.includes('_@_') && EVIDENCES_CATALOG[base]?.dataType === 'C') {
       explicitValuedScalarBases.add(base);
     }
-    addTokenWithMeta(parsed.raw, {
+    const metaInfo = {
       source: parsed.source,
       span: parsed.span,
       confidence: parsed.confidence
-    });
+    };
+    addTokenWithMeta(parsed.raw, metaInfo);
+    if (PAIN_CHILD_BASES.has(base) && !absentBaseSet.has('E_53')) {
+      addTokenWithMeta('E_53', metaInfo);
+      explicitPresentSet.add('E_53');
+    } else if (RASH_CHILD_BASES.has(base) && !absentBaseSet.has('E_129')) {
+      addTokenWithMeta('E_129', metaInfo);
+      explicitPresentSet.add('E_129');
+    } else if (EDEMA_CHILD_BASES.has(base) && !absentBaseSet.has('E_151')) {
+      addTokenWithMeta('E_151', metaInfo);
+      explicitPresentSet.add('E_151');
+    }
   }
 
   if (extractedFindings) {

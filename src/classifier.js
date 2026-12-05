@@ -366,6 +366,9 @@ export function evaluateLocalClinicalFallback(telemetry, payload) {
 
 const EXTRACTION_CHUNK_SIZE = 45;
 const PAIN_SITE_CHUNK_SIZE = 55;
+const PAIN_CHILD_BASES = new Set(['E_54', 'E_55', 'E_56', 'E_57', 'E_58', 'E_59']);
+const RASH_CHILD_BASES = new Set(['E_130', 'E_131', 'E_132', 'E_133', 'E_134', 'E_135', 'E_136']);
+const EDEMA_CHILD_BASES = new Set(['E_152']);
 const GATED_RASH_CHILDREN = ['E_130', 'E_131', 'E_132', 'E_133', 'E_134', 'E_135', 'E_136'];
 const GATED_PAIN_CHILDREN = ['E_54', 'E_56', 'E_57', 'E_58', 'E_59'];
 const GATED_EDEMA_CHILDREN = ['E_152'];
@@ -639,6 +642,13 @@ function reconstructStructuredEvidences(patientInput, extractedFindings = null) 
     if (!code) continue;
     const base = getBase(code);
     if (!base || explicitAbsentBases.has(base)) continue;
+    if (
+      (PAIN_CHILD_BASES.has(base) && explicitAbsentBases.has('E_53')) ||
+      (RASH_CHILD_BASES.has(base) && explicitAbsentBases.has('E_129')) ||
+      (EDEMA_CHILD_BASES.has(base) && explicitAbsentBases.has('E_151'))
+    ) {
+      continue;
+    }
     if (code === 'E_204_@_V_10') {
       for (const existingKey of [...presentMap.keys()]) {
         if (existingKey === 'E_204' || existingKey.startsWith('E_204_@_')) {
@@ -660,6 +670,26 @@ function reconstructStructuredEvidences(patientInput, extractedFindings = null) 
       explicitScalarValuedBases.add(base);
     }
     addPresent(item);
+    const impliedParent = PAIN_CHILD_BASES.has(base)
+      ? 'E_53'
+      : RASH_CHILD_BASES.has(base)
+        ? 'E_129'
+        : EDEMA_CHILD_BASES.has(base)
+          ? 'E_151'
+          : null;
+    if (impliedParent && !explicitAbsentBases.has(impliedParent)) {
+      explicitPresentBases.add(impliedParent);
+      if (typeof item === 'object' && item !== null) {
+        addPresent({
+          code: impliedParent,
+          source: item.source || 'chart',
+          ...(item.span != null ? { span: item.span } : {}),
+          ...(item.confidence != null ? { confidence: item.confidence } : {})
+        });
+      } else {
+        addPresent(impliedParent);
+      }
+    }
   }
 
   const supersededScalarBases = new Set();
@@ -699,6 +729,13 @@ function reconstructStructuredEvidences(patientInput, extractedFindings = null) 
       if (!code) continue;
       const base = getBase(code);
       if (!base || explicitAbsentBases.has(base) || clearedBases.has(base)) continue;
+      if (
+        (PAIN_CHILD_BASES.has(base) && explicitAbsentBases.has('E_53')) ||
+        (RASH_CHILD_BASES.has(base) && explicitAbsentBases.has('E_129')) ||
+        (EDEMA_CHILD_BASES.has(base) && explicitAbsentBases.has('E_151'))
+      ) {
+        continue;
+      }
       if (code.includes('_@_') && (explicitScalarValuedBases.has(base) || supersededScalarBases.has(base))) continue;
       if (typeof tok === 'string') {
         const prov = summaryMetaByBase.get(base);
@@ -717,6 +754,13 @@ function reconstructStructuredEvidences(patientInput, extractedFindings = null) 
       const itemCode = String(item.code).trim();
       const base = getBase(itemCode);
       if (!base || explicitAbsentBases.has(base) || clearedBases.has(base)) continue;
+      if (
+        (PAIN_CHILD_BASES.has(base) && explicitAbsentBases.has('E_53')) ||
+        (RASH_CHILD_BASES.has(base) && explicitAbsentBases.has('E_129')) ||
+        (EDEMA_CHILD_BASES.has(base) && explicitAbsentBases.has('E_151'))
+      ) {
+        continue;
+      }
       if (itemCode.includes('_@_') && (explicitScalarValuedBases.has(base) || supersededScalarBases.has(base))) continue;
       const baseMeta = {
         code: itemCode,

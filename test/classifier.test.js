@@ -26,13 +26,28 @@ import {
   DEFAULT_OPENJEV_MODEL_ID,
   OPENJEV_MODELS,
   buildCatalogIndex,
-  buildGbnfStringUnion
+  buildGbnfStringUnion,
+  labelsFor,
+  normalizePatientAge,
+  dedupeRepeatedSentences,
+  boundNoteForContext,
+  selectStage3Candidates,
+  buildExtractMemoKey,
+  buildEvalMemoKey
 } from '../public/openjev-worker.js';
+import {
+  assertSystemOneExtractionEvents,
+  selectPreset
+} from './e2e/browser-harness.mjs';
 import * as browserEngine from '../public/clinical-browser-engine.js';
 import {
   extractClinicalFindingsWithSystemOne,
   onRequestPost as cloudOnRequestPost
 } from '../../h3manth-apps/functions/ai/ddx/api/classify.js';
+import {
+  onRequestGet as cloudCatalogGet,
+  onRequestHead as cloudCatalogHead
+} from '../../h3manth-apps/functions/ai/ddx/api/catalog.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -1464,6 +1479,326 @@ test('F5/F6/F7: Cloud Pass-1 child gating, mergeOpenJevEvaluation ESI/orderSet s
   }
 });
 
+test('F6 Regression: nextBestQuestions excludes V_11 ("NA") and V_123 ("nowhere") from M and C choices across pain, rash, and edema', () => {
+  const scenarios = [
+    { age: 52, sex: 'F', evidences: ['E_151', 'E_42', 'E_66'] },
+    { age: 29, sex: 'M', evidences: ['E_129', 'E_91'] },
+    { age: 58, sex: 'M', evidences: ['E_53', 'E_14'] },
+    { age: 44, sex: 'F', evidences: ['E_53', 'E_201'] }
+  ];
+
+  for (const sc of scenarios) {
+    const tel = analyzePatientEncounter(sc);
+    for (const q of tel.activeInquiry.nextBestQuestions) {
+      const vCodes = (q.choices || []).map((ch) => ch.vCode);
+      assert.equal(
+        vCodes.includes('V_11'),
+        false,
+        `Question ${q.code} leaked V_11 ("NA") in choices: ${JSON.stringify(vCodes)}`
+      );
+      assert.equal(
+        vCodes.includes('V_123'),
+        false,
+        `Question ${q.code} leaked V_123 ("nowhere") in choices: ${JSON.stringify(vCodes)}`
+      );
+    }
+  }
+});
+
+test('F6/F7 Regression: parent-denial gating blocks all pain (E_54..E_59), rash (E_130..E_136), and edema (E_152) children', async () => {
+  // 1. nextBestQuestions blocks all children when parent is denied
+  const painDenied = analyzePatientEncounter({
+    age: 45,
+    sex: 'M',
+    evidences: ['E_14', 'E_201'],
+    absentEvidences: ['E_53']
+  });
+  assert.equal(
+    painDenied.activeInquiry.nextBestQuestions.some((q) => /^E_5[4-9]$/.test(q.code)),
+    false,
+    'Denied E_53 must block E_54..E_59'
+  );
+
+  const rashDenied = analyzePatientEncounter({
+    age: 30,
+    sex: 'F',
+    evidences: ['E_91', 'E_42'],
+    absentEvidences: ['E_129']
+  });
+  assert.equal(
+    rashDenied.activeInquiry.nextBestQuestions.some((q) => /^E_13[0-6]$/.test(q.code)),
+    false,
+    'Denied E_129 must block E_130..E_136'
+  );
+
+  const edemaDenied = analyzePatientEncounter({
+    age: 55,
+    sex: 'F',
+    evidences: ['E_66', 'E_155'],
+    absentEvidences: ['E_151']
+  });
+  assert.equal(
+    edemaDenied.activeInquiry.nextBestQuestions.some((q) => q.code === 'E_152'),
+    false,
+    'Denied E_151 must block E_152'
+  );
+
+  // 2. Cloud Pass-1 extraction strips all leaked children when parents are absent or denied
+  const leakyClient = {
+    async systemOne({ questions }) {
+      const answers = {};
+      for (const k of Object.keys(questions || {})) {
+        if (k === 'E_53') {
+          answers[k] = { type: 'choice', choice: 'absent', probabilities: { present: 0.02, absent: 0.94, not_mentioned: 0.04 }, confidence: 0.94 };
+        } else if (/^E_5[4-9]$/.test(k) || /^E_13[0-6]$/.test(k) || k === 'E_152' || k === 'E_201') {
+          answers[k] = { type: 'choice', choice: 'present', probabilities: { present: 0.91, absent: 0.04, not_mentioned: 0.05 }, confidence: 0.91 };
+        } else {
+          answers[k] = { type: 'choice', choice: 'not_mentioned', probabilities: { present: 0.02, absent: 0.02, not_mentioned: 0.96 }, confidence: 0.96 };
+        }
+      }
+      return { model: 'jev-1.14.0-mock', answers };
+    }
+  };
+  const extracted = await extractClinicalFindingsWithTypeSafe(leakyClient, {
+    narrative: 'cough, denies pain',
+    age: 40,
+    sex: 'F'
+  });
+  const presentCodes = extracted.present.map((p) => p.code);
+  assert.ok(presentCodes.includes('E_201'));
+  assert.equal(
+    presentCodes.some((c) => /^E_5[4-9]$/.test(c) || /^E_13[0-6]$/.test(c) || c === 'E_152'),
+    false,
+    `Leaked child codes survived parent denial/absence: ${JSON.stringify(presentCodes)}`
+  );
+});
+
+test('M2.5 Regression: PAIN_CHILD_BASES implies E_53 for E_56/E_58/E_59 and blocks orphan children when parent is denied', () => {
+  // 1. E_56, E_58, E_59 in extractedFindings imply E_53 when E_53 is not denied
+  for (const childToken of ['E_56_@_7', 'E_58_@_6', 'E_59_@_5']) {
+    const norm = normalizePatientFeatures({
+      evidences: ['E_201'],
+      extractedFindings: {
+        present: [{ code: childToken, baseCode: childToken.split('_@_')[0], source: 'system_one' }],
+        absent: [],
+        antecedents: []
+      }
+    });
+    assert.ok(
+      norm.baseCodes.includes('E_53'),
+      `Expected ${childToken} to imply E_53, got baseCodes=${JSON.stringify(norm.baseCodes)}`
+    );
+    assert.ok(
+      norm.baseCodes.includes(childToken.split('_@_')[0]),
+      `Expected ${childToken} retained in baseCodes`
+    );
+  }
+
+  // 2. Denied E_53 suppresses orphan E_54..E_59 from extractedFindings
+  const deniedPain = normalizePatientFeatures({
+    evidences: ['E_201'],
+    absentEvidences: ['E_53'],
+    extractedFindings: {
+      present: ['E_54_@_V_161', 'E_55_@_V_101', 'E_56_@_8', 'E_57_@_V_106', 'E_58_@_6', 'E_59_@_4'],
+      absent: [],
+      antecedents: []
+    }
+  });
+  assert.equal(
+    deniedPain.featureTokens.some((t) => /^E_5[3-9](?:$|_@_)/.test(t)),
+    false,
+    `Expected denied E_53 to suppress E_54..E_59 tokens, got ${JSON.stringify(deniedPain.featureTokens)}`
+  );
+
+  // 3. Denied E_129 suppresses E_130..E_136 and denied E_151 suppresses E_152
+  const deniedRashAndEdema = normalizePatientFeatures({
+    evidences: ['E_91'],
+    absentEvidences: ['E_129', 'E_151'],
+    extractedFindings: {
+      present: ['E_130_@_V_157', 'E_133_@_4', 'E_152_@_V_119'],
+      absent: [],
+      antecedents: []
+    }
+  });
+  assert.equal(
+    deniedRashAndEdema.featureTokens.some((t) => /^E_13[0-6](?:$|_@_)/.test(t) || /^E_152(?:$|_@_)/.test(t)),
+    false,
+    `Expected denied E_129/E_151 to suppress child tokens, got ${JSON.stringify(deniedRashAndEdema.featureTokens)}`
+  );
+
+  // 4. Direct evidences child overrides vs absentEvidences consistency (Finding 7)
+  const directDeniedPain = normalizePatientFeatures({
+    evidences: ['E_201', 'E_55_@_V_84', 'E_56_@_8'],
+    absentEvidences: ['E_53']
+  });
+  assert.equal(
+    directDeniedPain.baseCodes.some((c) => /^E_5[3-9]$/.test(c)),
+    false,
+    `Expected denied E_53 to suppress direct child evidences E_55/E_56, got ${JSON.stringify(directDeniedPain.baseCodes)}`
+  );
+  assert.ok(directDeniedPain.absentCodes.includes('E_53'));
+
+  const directDeniedRashEdema = normalizePatientFeatures({
+    evidences: ['E_130_@_V_157', 'E_152_@_V_119'],
+    absentEvidences: ['E_129', 'E_151']
+  });
+  assert.equal(
+    directDeniedRashEdema.baseCodes.some((c) => /^E_13[0-6]$/.test(c) || c === 'E_152'),
+    false,
+    `Expected denied E_129/E_151 to suppress direct child evidences, got ${JSON.stringify(directDeniedRashEdema.baseCodes)}`
+  );
+
+  const directImpliedParent = normalizePatientFeatures({
+    evidences: ['E_55_@_V_84']
+  });
+  assert.ok(
+    directImpliedParent.baseCodes.includes('E_53'),
+    `Expected direct E_55_@_V_84 without denied E_53 to imply E_53, got ${JSON.stringify(directImpliedParent.baseCodes)}`
+  );
+  assert.ok(directImpliedParent.featureTokens.includes('E_55_@_V_84'));
+});
+
+test('M2.5 Iteration 2 Regression: openjev-worker helpers (pain retention, memo keys, age:0, dedupe, bounds, labelsFor)', () => {
+  // Finding 1: selectStage3Candidates preserves E_53/E_55/E_57 even with >=12 scalar candidates
+  const candMap = new Map();
+  for (let i = 1; i <= 14; i += 1) {
+    candMap.set(`E_${i}`, { code: `E_${i}`, baseCode: `E_${i}`, label: `Sym ${i}`, source: 'system_one' });
+  }
+  candMap.set('E_53', { code: 'E_53', baseCode: 'E_53', label: 'Pain', source: 'system_one' });
+  candMap.set('E_55_@_V_84', { code: 'E_55_@_V_84', baseCode: 'E_55', label: 'flank(R)', source: 'system_one' });
+  candMap.set('E_57_@_V_106', { code: 'E_57_@_V_106', baseCode: 'E_57', label: 'cheek(L)', source: 'system_one' });
+  const selected = selectStage3Candidates(candMap, 12);
+  assert.equal(selected.filter((x) => x.baseCode !== 'E_53' && x.baseCode !== 'E_55' && x.baseCode !== 'E_57').length, 12);
+  assert.ok(selected.some((x) => x.code === 'E_53'));
+  assert.ok(selected.some((x) => x.code === 'E_55_@_V_84'));
+  assert.ok(selected.some((x) => x.code === 'E_57_@_V_106'));
+
+  // Finding 3: normalizePatientAge preserves age 0 and memo keys never collide
+  assert.equal(normalizePatientAge(0), 0);
+  assert.equal(normalizePatientAge('0'), 0);
+  assert.equal(normalizePatientAge(''), 45);
+  assert.equal(normalizePatientAge(null), 45);
+  assert.equal(normalizePatientAge(-3), 45);
+  assert.notEqual(
+    buildExtractMemoKey('minicpm5-2b', 0, 'F', 'fever and cough'),
+    buildExtractMemoKey('minicpm5-2b', 45, 'F', 'fever and cough')
+  );
+
+  const head = 'A'.repeat(620);
+  const tail = 'Z'.repeat(220);
+  const k1 = buildEvalMemoKey({
+    modelId: 'minicpm5-2b',
+    rawVignette: `${head}MIDDLE_ONE_CHEST_PAIN${tail}`,
+    dedupedVignette: `${head}MIDDLE_ONE_CHEST_PAIN${tail}`,
+    compactState: 'same-truncated-state',
+    candList: [{ id: 'c1', bayesianPosterior: 0.5 }],
+    organSystems: { ent: 'ENT', resp: 'Respiratory' },
+    questions: { q1: 'Q1' }
+  });
+  const k2 = buildEvalMemoKey({
+    modelId: 'minicpm5-2b',
+    rawVignette: `${head}MIDDLE_TWO_ANAPHYLAXIS${tail}`,
+    dedupedVignette: `${head}MIDDLE_TWO_ANAPHYLAXIS${tail}`,
+    compactState: 'same-truncated-state',
+    candList: [{ id: 'c1', bayesianPosterior: 0.5 }],
+    organSystems: { ent: 'ENT', resp: 'Respiratory' },
+    questions: { q1: 'Q1' }
+  });
+  const k3 = buildEvalMemoKey({
+    modelId: 'minicpm5-2b',
+    rawVignette: `${head}MIDDLE_ONE_CHEST_PAIN${tail}`,
+    dedupedVignette: `${head}MIDDLE_ONE_CHEST_PAIN${tail}`,
+    compactState: 'same-truncated-state',
+    candList: [{ id: 'c1', bayesianPosterior: 0.5 }],
+    organSystems: { gi: 'GI', neuro: 'Neuro' },
+    questions: { q1: 'Q1' }
+  });
+  assert.notEqual(k1, k2);
+  assert.notEqual(k1, k3);
+
+  // Finding 4: dedupeRepeatedSentences preserves No. 1/2, dedupes trailing '.', collapses '; ' run-ons, and boundNoteForContext caps length
+  const numNote = 'Assessment item No. 1: chest pain. ' + 'Filler history item. '.repeat(50) + 'Assessment item No. 2: denies fever.';
+  const dedupedNum = dedupeRepeatedSentences(numNote);
+  assert.ok(dedupedNum.includes('Assessment item No. 2: denies fever.'), `Lost No. 2 in: ${dedupedNum}`);
+
+  const trailNote = 'Patient has fever. ' + 'Filler symptom detail. '.repeat(50) + 'Patient has fever.';
+  const dedupedTrail = dedupeRepeatedSentences(trailNote);
+  assert.equal(dedupedTrail.endsWith('Patient has fever.'), false, `Trailing dot bypassed dedupe: ${dedupedTrail}`);
+
+  const runOn = 'patient has severe cough; '.repeat(550);
+  const dedupedRunOn = dedupeRepeatedSentences(runOn);
+  assert.equal(dedupedRunOn, 'patient has severe cough');
+
+  const uniqueLong = Array.from({ length: 800 }, (_, i) => `UniqueFinding${i}`).join(' ');
+  const bounded = boundNoteForContext(uniqueLong, 3200);
+  assert.ok(bounded.length <= 3200, `Expected <= 3200 chars, got ${bounded.length}`);
+  assert.ok(bounded.includes('UniqueFinding0') && bounded.includes('UniqueFinding799'));
+
+  // Finding 8: labelsFor enforces 0..20 range matching top_logprobs: 20
+  assert.deepEqual(labelsFor(3), ['A', 'B', 'C']);
+  assert.throws(() => labelsFor(21), /top_logprobs: 20/);
+});
+
+test('M2.5 Iteration 2 Regression: browser-harness correlation & selectPreset error/timeout enforcement', async () => {
+  // Finding 6a: assertSystemOneExtractionEvents must NOT mask failed/missing latest requestId with prior extract_result
+  const maskedEvents = [
+    { dir: 'out', data: { type: 'extract_findings', requestId: 'extract-1' } },
+    { dir: 'in', data: { type: 'extract_result', requestId: 'extract-1', extractionMethod: 'openjev_system_one' } },
+    { dir: 'out', data: { type: 'extract_findings', requestId: 'extract-2' } },
+    { dir: 'in', data: { type: 'error', requestId: 'extract-2', message: 'Simulated failure' } }
+  ];
+  assert.throws(
+    () => assertSystemOneExtractionEvents(maskedEvents, 'Probe 3A'),
+    /extract-2.*Simulated failure/
+  );
+
+  // Finding 6b: selectPreset throws immediately on worker error event
+  const mockErrorPage = {
+    async click() {},
+    async waitForSelector() {},
+    async waitForFunction() {},
+    async waitForTimeout() {},
+    async evaluate(fn, sinceIdx) {
+      if (sinceIdx === undefined) return 0;
+      return {
+        sentEval: true,
+        gotEval: false,
+        workerErr: 'Simulated eval OOM',
+        btnLabel: 'Evaluating...',
+        mode: 'openjev:minicpm5-2b'
+      };
+    }
+  };
+  await assert.rejects(
+    () => selectPreset(mockErrorPage, 'ddx-01-anaphylaxis', { waitForEval: true, timeoutMs: 200 }),
+    /Simulated eval OOM/
+  );
+
+  // Finding 6c: selectPreset throws explicit timeout when openjev eval never settles
+  const mockTimeoutPage = {
+    async click() {},
+    async waitForSelector() {},
+    async waitForFunction() {},
+    async waitForTimeout() {
+      await new Promise((r) => setTimeout(r, 40));
+    },
+    async evaluate(fn, sinceIdx) {
+      if (sinceIdx === undefined) return 0;
+      return {
+        sentEval: false,
+        gotEval: false,
+        workerErr: null,
+        btnLabel: 'Queued...',
+        mode: 'openjev:minicpm5-2b'
+      };
+    }
+  };
+  await assert.rejects(
+    () => selectPreset(mockTimeoutPage, 'ddx-01-anaphylaxis', { waitForEval: true, timeoutMs: 90 }),
+    /Timed out after 90ms/
+  );
+});
+
 test(
   'Optional Live jev-latest System One extraction parity smoke test',
   { skip: process.env.RUN_LIVE_JEV_TESTS !== '1' },
@@ -1487,3 +1822,135 @@ test(
     );
   }
 );
+
+test('M3 Regression: classify.js PAIN_CHILD_BASES (E_56/E_58/E_59) parent-denial gating, explicitPresent parent implication, and catalog.js parity', async () => {
+  const postM3OnRequestPost = await getPostM3OnRequestPost();
+  for (const [modeName, handler] of [
+    ['Pre-M3', cloudOnRequestPost],
+    ['Post-M3', postM3OnRequestPost]
+  ]) {
+    // 1. PAIN_CHILD_BASES (E_56, E_58, E_59) blocked when absentEvidences: ['E_53']
+    const deniedPainResp = await handler({
+      request: new Request('https://h3manth.com/ai/ddx/api/classify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          age: 45,
+          sex: 'F',
+          qmrOnly: true,
+          evidences: ['E_201', 'E_56_@_8'],
+          absentEvidences: ['E_53'],
+          extractedFindings: {
+            present: ['E_56_@_8', 'E_58_@_6', 'E_59_@_5'],
+            absent: [],
+            antecedents: []
+          }
+        })
+      }),
+      env: {}
+    });
+    assert.equal(deniedPainResp.status, 200);
+    const deniedPainJson = await deniedPainResp.json();
+    const presentSummaryCodes = (deniedPainJson.telemetry.evidenceSummary.topInformationContentFindings || []).map(
+      (f) => f.code
+    );
+    assert.equal(
+      presentSummaryCodes.some((c) => /^E_5[3-9]$/.test(c)),
+      false,
+      `${modeName}: denied E_53 must suppress E_54..E_59, got ${JSON.stringify(presentSummaryCodes)}`
+    );
+    assert.ok(
+      (deniedPainJson.telemetry.evidenceSummary.absentFindings || []).some((f) => f.code === 'E_53'),
+      `${modeName}: expected E_53 in absentFindings`
+    );
+
+    // 2. explicitPresent parent implication: E_55_@_V_84 implies E_53 and shields it from extractedFindings.absent: ['E_53']
+    const impliedParentResp = await handler({
+      request: new Request('https://h3manth.com/ai/ddx/api/classify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          age: 44,
+          sex: 'F',
+          qmrOnly: true,
+          evidences: ['E_55_@_V_84', 'E_201'],
+          extractedFindings: {
+            present: [{ code: 'E_201', baseCode: 'E_201', source: 'jev_system_one' }],
+            absent: [{ code: 'E_53', baseCode: 'E_53', source: 'jev_system_one' }],
+            antecedents: []
+          }
+        })
+      }),
+      env: {}
+    });
+    assert.equal(impliedParentResp.status, 200);
+    const impliedParentJson = await impliedParentResp.json();
+    const impliedCodes = (impliedParentJson.telemetry.evidenceSummary.topInformationContentFindings || []).map(
+      (f) => f.code
+    );
+    assert.ok(impliedCodes.includes('E_53'), `${modeName}: expected implied E_53 in ${JSON.stringify(impliedCodes)}`);
+    assert.ok(impliedCodes.includes('E_55'), `${modeName}: expected E_55 in ${JSON.stringify(impliedCodes)}`);
+    assert.equal(
+      (impliedParentJson.telemetry.evidenceSummary.absentFindings || []).some((f) => f.code === 'E_53'),
+      false,
+      `${modeName}: implied E_53 must not be marked absent`
+    );
+  }
+
+  // 3. catalog.js inBrowserDefault === 'openjev:minicpm5-2b' & HEAD returns 200
+  const catGetResp = await cloudCatalogGet({ env: {} });
+  assert.equal(catGetResp.status, 200);
+  const catJson = await catGetResp.json();
+  assert.equal(catJson.engine.inBrowserDefault, 'openjev:minicpm5-2b');
+  assert.equal(catJson.conditions.length, 49);
+  assert.equal(Object.keys(catJson.evidences).length, 223);
+
+  const catHeadResp = await cloudCatalogHead({ env: {} });
+  assert.equal(catHeadResp.status, 200);
+});
+
+test('M3 Regression: src/classifier.js reconstructStructuredEvidences clears stale E_53 denial on explicit E_55_@_V_84 and gates prior child tokens', async () => {
+  // 1. Precomputed telemetry had denied E_53; clinician explicitly confirms E_55_@_V_84
+  const priorDenied = analyzePatientEncounter({
+    age: 44,
+    sex: 'F',
+    evidences: ['E_201'],
+    absentEvidences: ['E_53']
+  });
+  assert.ok(priorDenied.normalizedFeatures.absentCodes.includes('E_53'));
+
+  const clearedByChild = await classifySymptomsWithTypeSafe(
+    {
+      ...priorDenied,
+      evidences: ['E_55_@_V_84', 'E_201']
+    },
+    { qmrOnly: true }
+  );
+  assert.equal(
+    clearedByChild.telemetry.normalizedFeatures.absentCodes.includes('E_53'),
+    false,
+    'Explicit E_55_@_V_84 must clear stale prior E_53 denial'
+  );
+  assert.ok(clearedByChild.telemetry.normalizedFeatures.baseCodes.includes('E_53'));
+  assert.ok(clearedByChild.telemetry.normalizedFeatures.featureTokens.includes('E_55_@_V_84'));
+
+  // 2. Precomputed telemetry had E_55_@_V_84 + E_56_@_7; clinician explicitly denies E_53
+  const priorPain = analyzePatientEncounter({
+    age: 44,
+    sex: 'F',
+    evidences: ['E_201', 'E_53', 'E_55_@_V_84', 'E_56_@_7']
+  });
+  const gatedByParent = await classifySymptomsWithTypeSafe(
+    {
+      ...priorPain,
+      absentEvidences: ['E_53']
+    },
+    { qmrOnly: true }
+  );
+  assert.equal(
+    gatedByParent.telemetry.normalizedFeatures.baseCodes.some((c) => /^E_5[3-9]$/.test(c)),
+    false,
+    `Explicitly denied E_53 must suppress prior E_54..E_59 tokens, got ${JSON.stringify(gatedByParent.telemetry.normalizedFeatures.baseCodes)}`
+  );
+  assert.ok(gatedByParent.telemetry.normalizedFeatures.absentCodes.includes('E_53'));
+});
