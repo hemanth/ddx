@@ -458,7 +458,7 @@ export async function loadOpenJevModel(modelId = DEFAULT_OPENJEV_MODEL_ID, onPro
     });
   } catch (err) {
     terminateAndRejectWorker(err);
-    throw err;
+    return promise;
   }
   return promise;
 }
@@ -492,13 +492,19 @@ export async function extractClinicalFindingsInBrowser({
   const requestId = nextRequestId('extract');
   const res = await new Promise((resolve, reject) => {
     pendingRequests.set(requestId, { resolve, reject });
-    worker.postMessage({
-      type: 'extract_findings',
-      requestId,
-      narrative: cleanNarrative,
-      age,
-      sex
-    });
+    try {
+      worker.postMessage({
+        type: 'extract_findings',
+        requestId,
+        narrative: cleanNarrative,
+        age,
+        sex
+      });
+    } catch (err) {
+      pendingRequests.delete(requestId);
+      terminateAndRejectWorker(err);
+      reject(err);
+    }
   });
 
   const present = Array.isArray(res.present) ? res.present : [];
@@ -532,16 +538,22 @@ export async function evaluateClinicalStateInBrowser({
   const requestId = nextRequestId('eval');
   return new Promise((resolve, reject) => {
     pendingRequests.set(requestId, { resolve, reject });
-    worker.postMessage({
-      type: 'evaluate',
-      requestId,
-      payload: {
-        state,
-        candidates,
-        organSystems,
-        questions
-      }
-    });
+    try {
+      worker.postMessage({
+        type: 'evaluate',
+        requestId,
+        payload: {
+          state,
+          candidates,
+          organSystems,
+          questions
+        }
+      });
+    } catch (err) {
+      pendingRequests.delete(requestId);
+      terminateAndRejectWorker(err);
+      reject(err);
+    }
   });
 }
 

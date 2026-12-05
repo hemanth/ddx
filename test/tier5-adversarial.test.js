@@ -14,6 +14,7 @@ import {
   mergeOpenJevEvaluation,
   loadOpenJevModel,
   extractClinicalFindingsInBrowser,
+  evaluateClinicalStateInBrowser,
   getLoadedOpenJevModelId,
   isOpenJevWorkerActive,
   resetOpenJevWorker
@@ -367,7 +368,7 @@ test('T5-U09 (G-05): POST /api/classify & server.mjs strict HTTP 400 validation 
   }
 });
 
-test('T5-U10 (G-24, G-25): Wllama memory-tuned defaults & worker crash/messageerror/WllamaRuntimeError recovery', async () => {
+test('T5-U10 (G-24, G-25, G-31): Wllama memory-tuned defaults & worker crash/messageerror/WllamaRuntimeError/postMessage recovery', async () => {
   // 1. G-24 safe memory defaults
   assert.ok(OPENJEV_WLLAMA_DEFAULTS.parallelDownloads <= 2, `Expected parallelDownloads <= 2, got ${OPENJEV_WLLAMA_DEFAULTS.parallelDownloads}`);
   assert.ok(OPENJEV_WLLAMA_DEFAULTS.n_ctx <= 2048, `Expected n_ctx <= 2048, got ${OPENJEV_WLLAMA_DEFAULTS.n_ctx}`);
@@ -536,6 +537,322 @@ test('T5-U10 (G-24, G-25): Wllama memory-tuned defaults & worker crash/messageer
     });
     assert.equal(caseC.getSpawnCount(), 2);
     assert.ok(recoveredC.presentCodes.includes('E_91'));
+
+    // Case D (G-31): synchronous worker.postMessage throw in extractClinicalFindingsInBrowser & evaluateClinicalStateInBrowser
+    resetOpenJevWorker();
+    const caseD = makeMockWorkerFactory((idx, msg) => {
+      if (msg.type === 'load') return { reply: { type: 'ready', modelId: msg.modelId, warmupMs: 1 } };
+      if (idx === 1 && (msg.type === 'extract_findings' || msg.type === 'evaluate')) {
+        throw new Error(`Simulated postMessage clone error on ${msg.type}`);
+      }
+      if (msg.type === 'evaluate') {
+        return {
+          reply: {
+            type: 'evaluated',
+            requestId: msg.requestId,
+            modelId: 'minicpm5-2b',
+            model: 'openjev/minicpm5-2b',
+            latencyMs: 5,
+            readouts: 10
+          }
+        };
+      }
+      return {
+        reply: {
+          type: 'extract_result',
+          requestId: msg.requestId,
+          modelId: 'minicpm5-2b',
+          present: [{ code: 'E_201', baseCode: 'E_201', label: 'Cough', span: 'cough', confidence: 0.9, source: 'system_one' }],
+          absent: [],
+          antecedents: []
+        }
+      };
+    });
+    // Override postMessage on worker #1 to throw synchronously after load succeeds
+    const caseDFactory = () => {
+      const w = caseD.factory();
+      if (w.idx === 1) {
+        const origPost = w.postMessage.bind(w);
+        w.postMessage = (msg) => {
+          if (msg.type === 'extract_findings' || msg.type === 'evaluate') {
+            throw new Error(`Simulated postMessage clone error on ${msg.type}`);
+          }
+          return origPost(msg);
+        };
+      }
+      return w;
+    };
+
+    await assert.rejects(
+      () =>
+        extractClinicalFindingsInBrowser({
+          narrative: 'cough',
+          modelId: 'minicpm5-2b',
+          workerFactory: caseDFactory
+        }),
+      /Simulated postMessage clone error on extract_findings/
+    );
+    assert.equal(caseD.workers[0].terminated, true);
+    assert.equal(getLoadedOpenJevModelId(), null);
+    assert.equal(isOpenJevWorkerActive(), false);
+
+    // Retry extract succeeds cleanly on worker #2
+    const recoveredDExtract = await extractClinicalFindingsInBrowser({
+      narrative: 'cough',
+      modelId: 'minicpm5-2b',
+      workerFactory: caseDFactory
+    });
+    assert.equal(caseD.getSpawnCount(), 2);
+    assert.ok(recoveredDExtract.presentCodes.includes('E_201'));
+
+    // Also verify evaluateClinicalStateInBrowser synchronous postMessage throw
+    resetOpenJevWorker();
+    const caseDEval = makeMockWorkerFactory((idx, msg) => {
+      if (msg.type === 'load') return { reply: { type: 'ready', modelId: msg.modelId, warmupMs: 1 } };
+      return {
+        reply: {
+          type: 'evaluated',
+          requestId: msg.requestId,
+          modelId: 'minicpm5-2b',
+          model: 'openjev/minicpm5-2b',
+          latencyMs: 5,
+          readouts: 10
+        }
+      };
+    });
+    const caseDEvalFactory = () => {
+      const w = caseDEval.factory();
+      if (w.idx === 1) {
+        const origPost = w.postMessage.bind(w);
+        w.postMessage = (msg) => {
+          if (msg.type === 'evaluate') {
+            throw new Error('Simulated postMessage clone error on evaluate');
+          }
+          return origPost(msg);
+        };
+      }
+      return w;
+    };
+
+    const qmrState = classifyInBrowserQmr({ evidences: ['E_201'], age: 35, sex: 'F' }).systemOneInspector;
+    await assert.rejects(
+      () =>
+        evaluateClinicalStateInBrowser({
+          state: qmrState.state,
+          candidates: [],
+          questions: qmrState.questions,
+          modelId: 'minicpm5-2b',
+          workerFactory: caseDEvalFactory
+        }),
+      /Simulated postMessage clone error on evaluate/
+    );
+    assert.equal(caseDEval.workers[0].terminated, true);
+    assert.equal(getLoadedOpenJevModelId(), null);
+    assert.equal(isOpenJevWorkerActive(), false);
+
+    const recoveredDEval = await evaluateClinicalStateInBrowser({
+      state: qmrState.state,
+      candidates: [],
+      questions: qmrState.questions,
+      modelId: 'minicpm5-2b',
+      workerFactory: caseDEvalFactory
+    });
+    assert.equal(caseDEval.getSpawnCount(), 2);
+    assert.equal(recoveredDEval.type, 'evaluated');
+  } finally {
+    resetOpenJevWorker();
+  }
+});
+
+test('T5-U11 (G-28): real openjev-worker.js propagates fatal WllamaRuntimeError in Stage 1/2A/2B/2C and resets worker for clean retry', async () => {
+  const { Worker } = await import('node:worker_threads');
+  const workerUrl = new URL('../public/openjev-worker.js', import.meta.url).href;
+
+  function makeRealOpenJevThreadFactory(failStage = 'stage2b') {
+    let spawnCount = 0;
+    const workers = [];
+    const factory = () => {
+      spawnCount += 1;
+      const bootNum = spawnCount;
+      const listeners = { message: [], error: [], messageerror: [] };
+      const bootstrapCode = `
+        import { parentPort, workerData } from 'node:worker_threads';
+        import { registerHooks } from 'node:module';
+
+        const mockWllamaSource = \`
+          export const LoggerWithoutDebug = {};
+          export class Wllama {
+            async loadModelFromUrl() {}
+            async exit() {}
+            async createChatCompletion(req) {
+              const sys = req?.messages?.[0]?.content || '';
+              const usr = req?.messages?.[1]?.content || '';
+              if (usr === 'Reply with A or B.') {
+                return {
+                  choices: [{ logprobs: { content: [{ top_logprobs: [
+                    { token: 'A', bytes: [65], id: 32, logprob: -0.1 },
+                    { token: 'B', bytes: [66], id: 33, logprob: -2.0 }
+                  ] }] } }],
+                  usage: { prompt_tokens: 4 }
+                };
+              }
+              if (sys.includes('Decompose every finding')) {
+                if (${bootNum === 1 && failStage === 'stage1'}) {
+                  const e = new Error('WllamaRuntimeError: Aborted(OOM)');
+                  e.name = 'RuntimeError';
+                  throw e;
+                }
+                return {
+                  choices: [{ message: { content: JSON.stringify({
+                    present_symptoms: ['pain in belly'],
+                    pain_locations: ['belly'],
+                    pain_radiations: [],
+                    antecedents: ${failStage === 'stage2c' ? "['asthma']" : '[]'},
+                    exposures_or_triggers: [],
+                    denied_findings: []
+                  }) } }],
+                  usage: { prompt_tokens: 10 }
+                };
+              }
+              if (sys.includes('clinical ontology mapper')) {
+                if (${bootNum === 1 && failStage === 'stage2a'}) {
+                  const e = new Error('WllamaRuntimeError: Aborted(OOM)');
+                  e.name = 'RuntimeError';
+                  throw e;
+                }
+                return {
+                  choices: [{ logprobs: { content: [{ top_logprobs: [
+                    { token: 'A', bytes: [65], logprob: -3.0 }
+                  ] }] } }],
+                  usage: { prompt_tokens: 10 }
+                };
+              }
+              if (sys.includes('clinical anatomy mapper')) {
+                if (${bootNum === 1 && failStage === 'stage2b'}) {
+                  const e = new Error('WllamaRuntimeError: Aborted(OOM)');
+                  e.name = 'RuntimeError';
+                  throw e;
+                }
+                return {
+                  choices: [{ message: { content: JSON.stringify({ loc_0: ['belly'] }) } }],
+                  usage: { prompt_tokens: 10 }
+                };
+              }
+              if (sys.includes('clinical medical-history')) {
+                if (${bootNum === 1 && failStage === 'stage2c'}) {
+                  const e = new Error('WllamaRuntimeError: Aborted(OOM)');
+                  e.name = 'RuntimeError';
+                  throw e;
+                }
+              }
+              return {
+                choices: [{ logprobs: { content: [{ top_logprobs: [
+                  { token: 'A', bytes: [65], logprob: -0.1 },
+                  { token: 'B', bytes: [66], logprob: -2.0 }
+                ] }] } }],
+                usage: { prompt_tokens: 10 }
+              };
+            }
+          }
+        \`;
+
+        registerHooks({
+          resolve(specifier, context, nextResolve) {
+            if (specifier.endsWith('/vendor/wllama/index.js')) {
+              return { shortCircuit: true, url: 'mock://wllama' };
+            }
+            return nextResolve(specifier, context);
+          },
+          load(url, context, nextLoad) {
+            if (url === 'mock://wllama') {
+              return { shortCircuit: true, format: 'module', source: mockWllamaSource };
+            }
+            return nextLoad(url, context);
+          }
+        });
+
+        const msgListeners = [];
+        globalThis.self = globalThis;
+        globalThis.self.location = { href: workerData.workerUrl };
+        globalThis.self.postMessage = (msg) => parentPort.postMessage(msg);
+        globalThis.self.addEventListener = (type, fn) => {
+          if (type === 'message') msgListeners.push(fn);
+        };
+        parentPort.on('message', (data) => {
+          for (const fn of msgListeners) fn({ data });
+        });
+        await import(workerData.workerUrl + '?boot=' + workerData.bootNum);
+        parentPort.postMessage({ __booted: true });
+      `;
+
+      const thread = new Worker(bootstrapCode, {
+        eval: true,
+        workerData: { workerUrl, bootNum }
+      });
+      let booted = false;
+      const queuedMsgs = [];
+      thread.on('message', (data) => {
+        if (data?.__booted) {
+          booted = true;
+          while (queuedMsgs.length) thread.postMessage(queuedMsgs.shift());
+          return;
+        }
+        for (const fn of listeners.message) fn({ data });
+      });
+      thread.on('error', (err) => {
+        for (const fn of listeners.error) fn({ message: err?.message || String(err) });
+      });
+
+      const w = {
+        bootNum,
+        terminated: false,
+        addEventListener(type, fn) {
+          listeners[type]?.push(fn);
+        },
+        postMessage(msg) {
+          if (booted) thread.postMessage(msg);
+          else queuedMsgs.push(msg);
+        },
+        terminate() {
+          w.terminated = true;
+          thread.terminate().catch(() => {});
+        }
+      };
+      workers.push(w);
+      return w;
+    };
+    return { factory, workers, getSpawnCount: () => spawnCount };
+  }
+
+  resetOpenJevWorker();
+  try {
+    for (const failStage of ['stage2b', 'stage1', 'stage2a', 'stage2c']) {
+      resetOpenJevWorker();
+      const harness = makeRealOpenJevThreadFactory(failStage);
+      await assert.rejects(
+        () =>
+          extractClinicalFindingsInBrowser({
+            narrative: 'pain in belly',
+            modelId: 'qwen3-0.6b',
+            workerFactory: harness.factory
+          }),
+        /WllamaRuntimeError/
+      );
+      assert.equal(harness.workers[0].terminated, true, `Expected worker terminated on ${failStage} fatal error`);
+      assert.equal(getLoadedOpenJevModelId(), null, `Expected loadedModelId null after ${failStage} fatal error`);
+      assert.equal(isOpenJevWorkerActive(), false, `Expected worker inactive after ${failStage} fatal error`);
+
+      const recovered = await extractClinicalFindingsInBrowser({
+        narrative: 'pain in belly',
+        modelId: 'qwen3-0.6b',
+        workerFactory: harness.factory
+      });
+      assert.equal(harness.getSpawnCount(), 2);
+      assert.ok(
+        recovered.presentCodes.includes('E_55_@_V_187'),
+        `Expected belly pain site E_55_@_V_187 after ${failStage} recovery, got ${JSON.stringify(recovered.presentCodes)}`
+      );
+    }
   } finally {
     resetOpenJevWorker();
   }

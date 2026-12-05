@@ -890,6 +890,349 @@ export function buildTier5Tests() {
           await session.close();
         }
       }
+    },
+    {
+      id: 'T5-E14',
+      tier: 5,
+      feature: 'F-E7+F-E1',
+      description: 'G-28: real openjev-worker.js propagates Stage 2B WllamaRuntimeError, resets worker state, and recovers on retry',
+      async run(ctx) {
+        const session = await ctx.openIsolatedSession();
+        try {
+          const { page, assertNoRuntimeErrors } = session;
+          let wllamaBootCount = 0;
+
+          await page.route('**/vendor/wllama/index.js*', (route) => {
+            wllamaBootCount += 1;
+            const bootNum = wllamaBootCount;
+            const body = `
+              export const LoggerWithoutDebug = {};
+              export class Wllama {
+                async loadModelFromUrl() {}
+                async exit() {}
+                async createChatCompletion(req) {
+                  const sys = req?.messages?.[0]?.content || '';
+                  const usr = req?.messages?.[1]?.content || '';
+                  if (usr === 'Reply with A or B.') {
+                    return {
+                      choices: [{ logprobs: { content: [{ top_logprobs: [
+                        { token: 'A', bytes: [65], id: 32, logprob: -0.1 },
+                        { token: 'B', bytes: [66], id: 33, logprob: -2.0 }
+                      ] }] } }],
+                      usage: { prompt_tokens: 4 }
+                    };
+                  }
+                  if (sys.includes('Decompose every finding')) {
+                    return {
+                      choices: [{ message: { content: JSON.stringify({
+                        present_symptoms: ['pain in belly'],
+                        pain_locations: ['belly'],
+                        pain_radiations: [],
+                        antecedents: [],
+                        exposures_or_triggers: [],
+                        denied_findings: []
+                      }) } }],
+                      usage: { prompt_tokens: 10 }
+                    };
+                  }
+                  if (sys.includes('clinical ontology mapper')) {
+                    return {
+                      choices: [{ logprobs: { content: [{ top_logprobs: [
+                        { token: 'A', bytes: [65], logprob: -3.0 }
+                      ] }] } }],
+                      usage: { prompt_tokens: 10 }
+                    };
+                  }
+                  if (sys.includes('clinical anatomy mapper')) {
+                    if (${bootNum} === 1) {
+                      const e = new Error('WllamaRuntimeError: Aborted(OOM)');
+                      e.name = 'RuntimeError';
+                      throw e;
+                    }
+                    return {
+                      choices: [{ message: { content: JSON.stringify({ loc_0: ['belly'] }) } }],
+                      usage: { prompt_tokens: 10 }
+                    };
+                  }
+                  return {
+                    choices: [{ logprobs: { content: [{ top_logprobs: [
+                      { token: 'A', bytes: [65], logprob: -0.1 },
+                      { token: 'B', bytes: [66], logprob: -2.0 }
+                    ] }] } }],
+                    usage: { prompt_tokens: 10 }
+                  };
+                }
+              }
+            `;
+            return route.fulfill({
+              status: 200,
+              headers: {
+                'Content-Type': 'application/javascript; charset=utf-8',
+                'Cross-Origin-Embedder-Policy': 'credentialless',
+                'Cross-Origin-Resource-Policy': 'same-origin'
+              },
+              body
+            });
+          });
+
+          await openApp(page, ctx.baseUrl);
+          await selectOpenJevModel(page, 'qwen3-0.6b');
+          await startBlankPatient(page);
+
+          // 1. Submit HPI -> Stage 2B throws fatal WllamaRuntimeError on boot #1
+          await page.fill('#clinical-narrative-input', 'pain in belly');
+          await page.click('#btn-run-diagnosis');
+          await page.waitForFunction(
+            () => {
+              const badge = document.getElementById('nlp-parse-status-badge')?.textContent || '';
+              const btn = document.getElementById('run-btn-label')?.textContent || '';
+              return /OpenJev Error/i.test(badge) && /Update Differential/i.test(btn);
+            },
+            null,
+            { timeout: 15000 }
+          );
+
+          const afterCrash = await page.evaluate(async () => {
+            const eng = await import(new URL('./clinical-browser-engine.js?v=5', window.location.href).href);
+            return {
+              loaded: eng.getLoadedOpenJevModelId(),
+              active: eng.isOpenJevWorkerActive(),
+              badge: document.getElementById('nlp-parse-status-badge')?.textContent || ''
+            };
+          });
+          assert.equal(afterCrash.loaded, null, 'Expected getLoadedOpenJevModelId() === null after fatal Stage 2B error');
+          assert.equal(afterCrash.active, false, 'Expected worker terminated after fatal Stage 2B error');
+          assert.match(afterCrash.badge, /OpenJev Error/i);
+
+          // 2. Retry HPI -> spawns worker #2, completes Stage 2B + Stage 3 cleanly, charts E_55_@_V_187
+          await submitHpiNote(page, { age: 40, sex: 'F', narrative: 'pain in belly today' });
+          const chart = await readChartBuckets(page);
+          assert.ok(wllamaBootCount >= 2, `Expected >= 2 worker Wllama boots, got ${wllamaBootCount}`);
+          assert.ok(chart.positives.some((p) => p.code === 'E_53'), 'Expected E_53 charted after retry');
+          assert.ok(
+            chart.positives.some((p) => p.code === 'E_55'),
+            `Expected E_55 belly site charted after Stage 2B recovery, got ${JSON.stringify(chart.positives)}`
+          );
+          await assertNoRuntimeErrors();
+        } finally {
+          await session.close();
+        }
+      }
+    },
+    {
+      id: 'T5-E15',
+      tier: 5,
+      feature: 'F-E7+F-E1',
+      description: 'G-29: Concurrent triggerOpenJevLoad during webgpuUnavailable auto-fallback processes queued HPI and clears fallback badge',
+      async run(ctx) {
+        const session = await ctx.openIsolatedSession();
+        try {
+          const { page, assertNoRuntimeErrors } = session;
+          await fulfillMockWorker(
+            page,
+            `
+              self.addEventListener('message', ({ data }) => {
+                if (!data || typeof data !== 'object') return;
+                if (data.type === 'load') {
+                  if (data.modelId === 'minicpm5-2b') {
+                    setTimeout(() => {
+                      self.postMessage({
+                        type: 'error',
+                        webgpuUnavailable: true,
+                        requiresWebGPU: true,
+                        modelId: 'minicpm5-2b',
+                        message: 'MiniCPM5 2B (1.56 GB) requires WebGPU hardware acceleration to avoid browser renderer OOM.'
+                      });
+                    }, 350);
+                  } else {
+                    setTimeout(() => {
+                      self.postMessage({ type: 'ready', modelId: data.modelId, modelName: 'Qwen3 0.6B', warmupMs: 1 });
+                    }, 60);
+                  }
+                } else if (data.type === 'extract_findings') {
+                  self.postMessage({
+                    type: 'extract_result',
+                    requestId: data.requestId,
+                    modelId: 'qwen3-0.6b',
+                    present: [{ code: 'E_201', baseCode: 'E_201', label: 'Cough', span: 'cough', confidence: 0.93, source: 'system_one' }],
+                    absent: [],
+                    antecedents: [],
+                    extractionMethod: 'openjev_system_one',
+                    latencyMs: 5
+                  });
+                } else if (data.type === 'evaluate') {
+                  self.postMessage({
+                    type: 'evaluated',
+                    requestId: data.requestId,
+                    modelId: 'qwen3-0.6b',
+                    model: 'openjev/qwen3-0.6b',
+                    latencyMs: 5,
+                    readouts: 10
+                  });
+                }
+              });
+            `
+          );
+
+          // Part A: HPI focus + immediate submit while minicpm5-2b is probing WebGPU -> auto-fallback to qwen3-0.6b runs extract+eval
+          await openApp(page, ctx.baseUrl);
+          await selectOpenJevModel(page, 'minicpm5-2b');
+          await startBlankPatient(page);
+
+          await page.focus('#clinical-narrative-input');
+          await page.waitForTimeout(50);
+          await page.fill('#clinical-narrative-input', 'dry cough');
+          await page.click('#btn-run-diagnosis');
+
+          await page.waitForFunction(
+            () => {
+              const evs = window.__ddxWorkerEvents || [];
+              const hasExtract = evs.some((e) => e.dir === 'in' && e.data?.type === 'extract_result');
+              const hasEval = evs.some((e) => e.dir === 'in' && e.data?.type === 'evaluated');
+              const btn = document.getElementById('run-btn-label')?.textContent || '';
+              return hasExtract && hasEval && /Update Differential/i.test(btn);
+            },
+            null,
+            { timeout: 15000 }
+          );
+
+          const partA = await page.evaluate(async () => {
+            const eng = await import(new URL('./clinical-browser-engine.js?v=5', window.location.href).href);
+            return {
+              mode: document.getElementById('engine-mode-select')?.value || '',
+              loaded: eng.getLoadedOpenJevModelId(),
+              nlpBadge: document.getElementById('nlp-parse-status-badge')?.textContent || ''
+            };
+          });
+          assert.equal(partA.mode, 'openjev:qwen3-0.6b');
+          assert.equal(partA.loaded, 'qwen3-0.6b');
+          assert.match(partA.nlpBadge, /System One Chart:/i);
+          assert.doesNotMatch(partA.nlpBadge, /Falling back|Queued/i);
+
+          const chart = await readChartBuckets(page);
+          assert.ok(chart.positives.some((p) => p.code === 'E_201'), 'Expected dry cough E_201 charted after auto-fallback');
+
+          // Part B: Focus-only auto-fallback (without HPI submit) refreshes #nlp-parse-status-badge off fallback text
+          await openApp(page, ctx.baseUrl);
+          await selectOpenJevModel(page, 'minicpm5-2b');
+          await startBlankPatient(page);
+          await page.focus('#clinical-narrative-input');
+
+          await page.waitForFunction(
+            () => {
+              const evs = window.__ddxWorkerEvents || [];
+              return evs.some((e) => e.dir === 'in' && e.data?.type === 'ready' && e.data?.modelId === 'qwen3-0.6b');
+            },
+            null,
+            { timeout: 15000 }
+          );
+          await page.waitForTimeout(80);
+          const focusBadge = (await page.locator('#nlp-parse-status-badge').textContent()) || '';
+          assert.doesNotMatch(focusBadge, /Falling back/i, `Badge stuck on fallback text: "${focusBadge}"`);
+          await assertNoRuntimeErrors();
+        } finally {
+          await session.close();
+        }
+      }
+    },
+    {
+      id: 'T5-E16',
+      tier: 5,
+      feature: 'F-E7',
+      description: 'G-30: #btn-mode-cloud terminates loaded OpenJev worker & initApp() ./api/catalog switch cancels early intent load',
+      async run(ctx) {
+        // Part A: #btn-mode-cloud click terminates already-loaded OpenJev worker
+        const sessionA = await ctx.openIsolatedSession();
+        try {
+          const { page, assertNoRuntimeErrors } = sessionA;
+          await fulfillMockWorker(page, buildMockWorkerScript());
+          await openApp(page, ctx.baseUrl);
+          await ensureOpenJevReady(page, 'minicpm5-2b');
+
+          const beforeCloud = await page.evaluate(async () => {
+            const eng = await import(new URL('./clinical-browser-engine.js?v=5', window.location.href).href);
+            return { loaded: eng.getLoadedOpenJevModelId(), active: eng.isOpenJevWorkerActive() };
+          });
+          assert.equal(beforeCloud.loaded, 'minicpm5-2b');
+          assert.equal(beforeCloud.active, true);
+
+          await switchToLocalQmrMode(page);
+
+          const afterCloud = await page.evaluate(async () => {
+            const eng = await import(new URL('./clinical-browser-engine.js?v=5', window.location.href).href);
+            return {
+              loaded: eng.getLoadedOpenJevModelId(),
+              active: eng.isOpenJevWorkerActive(),
+              mode: document.getElementById('engine-mode-select')?.value || ''
+            };
+          });
+          assert.equal(afterCloud.mode, 'typesafe-cloud');
+          assert.equal(afterCloud.loaded, null, 'Expected loaded OpenJev model cleared on #btn-mode-cloud');
+          assert.equal(afterCloud.active, false, 'Expected OpenJev worker terminated on #btn-mode-cloud');
+          await assertNoRuntimeErrors();
+        } finally {
+          await sessionA.close();
+        }
+
+        // Part B: slow ./api/catalog (liveJevReady: true) resets early intent-triggered OpenJev load
+        const sessionB = await ctx.openIsolatedSession();
+        try {
+          const { page, assertNoRuntimeErrors } = sessionB;
+          await fulfillMockWorker(
+            page,
+            `
+              self.addEventListener('message', ({ data }) => {
+                if (data?.type === 'load') {
+                  setTimeout(() => {
+                    self.postMessage({ type: 'ready', modelId: data.modelId, modelName: data.modelId, warmupMs: 1 });
+                  }, 1200);
+                }
+              });
+            `
+          );
+          await page.route('**/api/catalog', async (route) => {
+            await new Promise((r) => setTimeout(r, 450));
+            await route.fulfill({
+              status: 200,
+              contentType: 'application/json; charset=utf-8',
+              body: JSON.stringify({ engine: { liveJevReady: true } })
+            });
+          });
+
+          await openApp(page, ctx.baseUrl);
+          // Focus HPI immediately before ./api/catalog resolves
+          await page.focus('#clinical-narrative-input');
+          await page.waitForFunction(
+            () => (window.__ddxWorkerEvents || []).some((e) => e.dir === 'out' && e.data?.type === 'load'),
+            null,
+            { timeout: 5000 }
+          );
+
+          await page.waitForFunction(
+            () => document.getElementById('engine-mode-select')?.value === 'typesafe-cloud',
+            null,
+            { timeout: 5000 }
+          );
+          await page.waitForTimeout(150);
+
+          const afterCatalog = await page.evaluate(async () => {
+            const eng = await import(new URL('./clinical-browser-engine.js?v=5', window.location.href).href);
+            return {
+              loaded: eng.getLoadedOpenJevModelId(),
+              active: eng.isOpenJevWorkerActive(),
+              mode: document.getElementById('engine-mode-select')?.value || '',
+              badge: document.getElementById('nlp-parse-status-badge')?.textContent || ''
+            };
+          });
+          assert.equal(afterCatalog.mode, 'typesafe-cloud');
+          assert.equal(afterCatalog.loaded, null);
+          assert.equal(afterCatalog.active, false, 'Expected early intent OpenJev worker terminated once ./api/catalog enables Cloud mode');
+          assert.doesNotMatch(afterCatalog.badge, /OpenJev Error|Queued|Standby/i);
+          await assertNoRuntimeErrors();
+        } finally {
+          await sessionB.close();
+        }
+      }
     }
   ];
 }

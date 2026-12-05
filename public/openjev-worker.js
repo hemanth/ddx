@@ -343,7 +343,9 @@ async function clearEngineState() {
 
 function isFatalWorkerRuntimeError(err) {
   if (!err) return false;
-  if (err.name === 'RuntimeError' || err.constructor?.name === 'WllamaRuntimeError') return true;
+  if (err.fatal === true || err.name === 'RuntimeError' || err.constructor?.name === 'WllamaRuntimeError') {
+    return true;
+  }
   const msg = String(err?.message || err || '');
   return /WllamaRuntimeError|RuntimeError|wllama has crashed|device\.lost|device lost|out of memory|OOM|\babort(?:ed)?\b|WebAssembly\.Memory|Cannot allocate/i.test(
     msg
@@ -876,6 +878,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       };
     }
   } catch (err) {
+    if (isFatalWorkerRuntimeError(err)) throw err;
     console.warn('[openjev] Stage 1 error:', err?.message || err);
     decomposed = {
       present_symptoms: [boundedNoteText],
@@ -1034,6 +1037,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         }
       }
     } catch (err) {
+      if (isFatalWorkerRuntimeError(err)) throw err;
       console.warn('[openjev] Stage 2A error:', err?.message || err);
     }
   }
@@ -1120,6 +1124,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         }
       }
     } catch (err) {
+      if (isFatalWorkerRuntimeError(err)) throw err;
       console.warn('[openjev] Stage 2B error:', err?.message || err);
     }
   }
@@ -1239,6 +1244,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         }
       }
     } catch (err) {
+      if (isFatalWorkerRuntimeError(err)) throw err;
       console.warn('[openjev] Stage 2C error:', err?.message || err);
     }
   }
