@@ -1469,7 +1469,14 @@ async function drainOpenJevQueue() {
           narrative: task.narrative,
           age: task.age,
           sex: task.sex,
-          modelId: activeModelId
+          modelId: activeModelId,
+          onProgress: (ev) => {
+            if (task.seq !== encounterRunSeq || !isOpenJevSelected()) return;
+            if (ev?.label) {
+              if (nlpStatusBadge) nlpStatusBadge.textContent = `${ev.label} (${activeModelId})`;
+              if (runBtnLabel) runBtnLabel.textContent = ev.label;
+            }
+          }
         });
 
         if (

@@ -823,6 +823,13 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   }
 
   const startedAt = performance.now();
+  const EXTRACT_SOFT_BUDGET_MS = 35000;
+  const isOverBudget = () => performance.now() - startedAt > EXTRACT_SOFT_BUDGET_MS;
+  const yieldTurn = () => new Promise((r) => setTimeout(r, 0));
+  const emitStage = (stage, label) => {
+    send('extract_progress', { requestId, modelId: loadedModelId, stage, label });
+  };
+
   const normalizedAge = normalizePatientAge(age);
   const normalizedSex = String(sex || 'F').toUpperCase().startsWith('M') ? 'M' : 'F';
   const memoKey = buildExtractMemoKey(loadedModelId, normalizedAge, normalizedSex, cleanNarrative);
@@ -841,6 +848,8 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   const noteContext = `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundedNoteText}`;
   const verifyNoteContext = noteContext;
   const gbnf = getStage2GbnfResources();
+
+  emitStage(1, 'Stage 1/4 · Decomposing HPI...');
 
   // Stage 1: GBNF JSON Decomposition into atomic clinical spans
   const stage1Grammar = [
@@ -865,7 +874,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       'You are a clinical NLP extraction engine. Decompose every finding in the patient note into concise, deduplicated atomic clinical phrases in strict JSON (do not repeat identical phrases).',
       `${noteContext}\n\nExtract JSON arrays:\n- present_symptoms: every affirmed current symptom or complaint (both pain and non-pain symptoms)\n- pain_locations: anatomical body parts where pain or physical discomfort is felt ([] if none)\n- pain_radiations: body parts where pain radiates ([] if none)\n- antecedents: chronic conditions, past medical history, known allergies, smoking, or travel ([] if none)\n- exposures_or_triggers: any recent food/substance ingested, allergen contact, medication, or trigger right before symptom onset ([] if none)\n- denied_findings: every symptom explicitly denied, absent, or negated in the note, such as "denies X", "no X", or "without X" ([] if none)`,
       stage1Grammar,
-      260
+      180
     );
     if (s1?.parsed && typeof s1.parsed === 'object') {
       decomposed = {
@@ -904,19 +913,18 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   const candidateAbsent = new Map();
   const candidateAntecedents = new Map();
 
-  // Stage 2A: Exhaustive 6-chunk 1-token choice() grounding (<=16 items + NONE <= top_logprobs: 20)
-  // Running all 6 symChunks directly avoids any coarse-router misses on E_151/E_181/E_14/E_220,
-  // while keeping posSpans + negSpans in the same chunk loop builds each chunk's systemPrompt KV cache only once.
-  const posSpans = decomposed.present_symptoms.slice(0, 8);
-  const negSpans = decomposed.denied_findings.slice(0, 6);
-  const antSpans = decomposed.antecedents.slice(0, 6);
-  const triggerSpans = decomposed.exposures_or_triggers.slice(0, 4);
+  // Stage 2A: Coarse-to-Fine 1-token choice() grounding (1 cached router pass -> Top-1/Top-2 chunks per span)
+  // Reduces 84+ brute-force calls down to ~14-22 calls while preserving KV-cache locality per chunk.
+  const posSpans = decomposed.present_symptoms.slice(0, 7);
+  const negSpans = decomposed.denied_findings.slice(0, 5);
+  const antSpans = decomposed.antecedents.slice(0, 5);
+  const triggerSpans = decomposed.exposures_or_triggers.slice(0, 2);
   const isFallbackFullNote = posSpans.length === 1 && (posSpans[0] === cleanNarrative || posSpans[0] === boundedNoteText);
 
   const buildRouterOpts = (chunks, noneDesc) => [
     ...chunks.map((ch, idx) => ({
       key: String(idx),
-      description: ch.map((ev) => ev.question || ev.label).join('; ')
+      description: ch.map((ev) => ev.label).join('; ')
     })),
     { key: 'NONE', description: noneDesc }
   ];
@@ -927,7 +935,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       prob: routerProbs[String(idx)] ?? 0
     })).sort((a, b) => b.prob - a.prob);
     if (ranked.length <= minTop) return ranked.map((r) => r.idx);
-    const k = ranked[0].prob >= 0.65 ? minTop : maxTop;
+    const k = ranked[0].prob >= 0.55 ? minTop : maxTop;
     return ranked.slice(0, k).map((r) => r.idx);
   };
 
@@ -940,14 +948,57 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   const negRunnerUpBySpan = negSpans.map(() => []);
 
   if (posSpans.length > 0 || negSpans.length > 0) {
+    emitStage(2, `Stage 2/4 · Grounding ${posSpans.length + negSpans.length} clinical spans...`);
+    await yieldTurn();
     try {
+      const posChunkAssignments = new Map();
+      const negChunkAssignments = new Map();
+
+      if (isFallbackFullNote) {
+        // Fallback single full note: scan all chunks once
+        for (let ci = 0; ci < gbnf.symChunks.length; ci += 1) {
+          posChunkAssignments.set(ci, [0]);
+        }
+      } else {
+        const symRouterOpts = buildRouterOpts(gbnf.symChunks, 'None of these symptom groups match');
+        const symRouterPrompt =
+          'You are a clinical ontology router. Select which symptom group contains the best DDXPlus match for the target clinical phrase, or NONE if none match.';
+        for (let si = 0; si < posSpans.length; si += 1) {
+          const rRes = await runSingleDirectChoice(
+            'Task: Route one affirmed clinical symptom phrase to the matching DDXPlus group.',
+            `Affirmed phrase: ${JSON.stringify(posSpans[si])}\nWhich symptom group contains the matching concept?`,
+            symRouterOpts,
+            { systemPrompt: symRouterPrompt, optionsInSystem: true, cachePrompt: true }
+          );
+          for (const ci of selectTopChunks(rRes.probabilities, gbnf.symChunks.length, 1, 2)) {
+            if (!posChunkAssignments.has(ci)) posChunkAssignments.set(ci, []);
+            posChunkAssignments.get(ci).push(si);
+          }
+        }
+        for (let si = 0; si < negSpans.length; si += 1) {
+          const rRes = await runSingleDirectChoice(
+            'Task: Route one denied clinical symptom phrase (ignoring negation words) to the matching DDXPlus group.',
+            `Denied phrase: ${JSON.stringify(negSpans[si])}\nWhich symptom group contains the concept being denied?`,
+            symRouterOpts,
+            { systemPrompt: symRouterPrompt, optionsInSystem: true, cachePrompt: true }
+          );
+          for (const ci of selectTopChunks(rRes.probabilities, gbnf.symChunks.length, 1, 2)) {
+            if (!negChunkAssignments.has(ci)) negChunkAssignments.set(ci, []);
+            negChunkAssignments.get(ci).push(si);
+          }
+        }
+      }
+
       for (let ci = 0; ci < gbnf.symChunks.length; ci += 1) {
+        const posSIs = posChunkAssignments.get(ci) || [];
+        const negSIs = negChunkAssignments.get(ci) || [];
+        if (posSIs.length === 0 && negSIs.length === 0) continue;
         const chunk = gbnf.symChunks[ci];
         const chunkOptions = [
           ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
           { key: 'NONE', description: 'None of the above match this phrase' }
         ];
-        for (let si = 0; si < posSpans.length; si += 1) {
+        for (const si of posSIs) {
           const spanPhrase = posSpans[si];
           const res = await runSingleDirectChoice(
             'Task: Map one isolated affirmed symptom/exposure phrase to the best matching DDXPlus option.',
@@ -963,7 +1014,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
           if (ranked[0] && ranked[0].prob >= 0.25) posPrimaryBySpan[si].push(ranked[0]);
           if (ranked[1]) posRunnerUpBySpan[si].push(ranked[1]);
         }
-        for (let si = 0; si < negSpans.length; si += 1) {
+        for (const si of negSIs) {
           const spanPhrase = negSpans[si];
           const res = await runSingleDirectChoice(
             'Task: Map one isolated denied/ruled-out symptom phrase (ignoring negation words) to the DDXPlus concept being denied.',
@@ -1088,12 +1139,14 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         : verifyNoteContext;
     const sitePrompt = `${siteNoteContext}\n\nMap each pain location to 1-2 matching anatomical labels from the allowed DDXPlus anatomical site list below:\n${locLines}${radLine}\n\nClinical anatomy convention: trunk/back pain corresponds to thoracic spine, posterior chest wall, or scapula (not head/neck unless head/neck pain is stated); abdominal pain corresponds to belly, flank, epigastric, hypochondrium, or iliac fossa.\n\nAllowed DDXPlus anatomical sites:\n${gbnf.siteListText}`;
 
+    emitStage(3, 'Stage 3/4 · Mapping anatomy & history...');
+    await yieldTurn();
     try {
       const s2b = await runGbnfJsonCompletion(
         'You are a clinical anatomy mapper. Map each listed pain location to 1-2 exact labels from the provided DDXPlus site list in valid JSON.',
         sitePrompt,
         siteGrammar,
-        160
+        120
       );
       for (let i = 0; i < locationPhrases.length; i += 1) {
         const spanPhrase = locationPhrases[i];
@@ -1191,11 +1244,12 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         }
       }
 
-      // Fallback to remaining antChunks only for any antecedent span that got zero match in Top-2
+      // Bounded fallback: check at most 1 additional top-ranked chunk for unmapped antecedent spans if within budget
       const unmappedAntSIs = antSpans.map((_, si) => si).filter((si) => antPrimaryBySpan[si].length === 0);
-      if (unmappedAntSIs.length > 0) {
+      if (unmappedAntSIs.length > 0 && !isOverBudget()) {
         for (let ci = 0; ci < gbnf.antChunks.length; ci += 1) {
-          const sis = unmappedAntSIs.filter((si) => !antCheckedBySpan[si].has(ci));
+          if (isOverBudget()) break;
+          const sis = unmappedAntSIs.filter((si) => !antCheckedBySpan[si].has(ci) && antCheckedBySpan[si].size < 3);
           if (sis.length === 0) continue;
           const chunk = gbnf.antChunks[ci];
           const chunkOptions = [
@@ -1203,6 +1257,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
             { key: 'NONE', description: 'None of the above match this medical history phrase' }
           ];
           for (const si of sis) {
+            antCheckedBySpan[si].add(ci);
             const spanPhrase = antSpans[si];
             const res = await runSingleDirectChoice(
               'Task: Map one isolated medical history / risk factor phrase to the best matching DDXPlus antecedent option.',
@@ -1249,7 +1304,9 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     }
   }
 
-  // Stage 3: 1-token noul() verification including DDXPLUS_KB ev.question + label + runner-up/context rescue
+  // Stage 3: 1-token noul() verification including DDXPLUS_KB ev.question + borderline label rescue
+  emitStage(4, 'Stage 4/4 · Verifying clinical findings...');
+  await yieldTurn();
   const verifyPresentPrompt =
     'Verify whether the clinical note explicitly states or clearly indicates the specified symptom or exposure (even using everyday phrasing). Answer strictly A or B.';
   const verifyNoulItem = async (item, sysPrompt, questionPrefix, allowLabelFallback = false) => {
@@ -1265,10 +1322,10 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       { systemPrompt: sysPrompt, optionsInSystem: true, cachePrompt: true }
     );
     const qConf = Number((check.probabilities.yes ?? 0.5).toFixed(3));
-    if (qConf >= 0.45 || !qText || qText === item.label || (!allowLabelFallback && qConf < 0.08)) {
+    if (qConf >= 0.45 || !qText || qText === item.label || qConf < (allowLabelFallback ? 0.15 : 0.22) || isOverBudget()) {
       return qConf;
     }
-    // Secondary check using clinical label when medical terminology (e.g. "Hemoptysis", "Skin rash") differs from lay question phrasing
+    // Secondary check using clinical label only for genuinely borderline scores
     const lblCheck = await runSingleDirectChoice(
       verifyNoteContext,
       `${questionPrefix} "${item.label}" (${qText}) for this patient?`,
@@ -1284,7 +1341,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
 
   const present = [];
   const verifiedPosSpanIndices = new Set();
-  for (const item of selectStage3Candidates(candidatePresent, 12)) {
+  for (const item of selectStage3Candidates(candidatePresent, 10)) {
     const { spanIndices, spanProb: _omitProb, ...cleanItem } = item;
     if (item.baseCode === 'E_53' || item.baseCode === 'E_55' || item.baseCode === 'E_57') {
       present.push({
@@ -1294,6 +1351,13 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       if (spanIndices) spanIndices.forEach((si) => verifiedPosSpanIndices.add(si));
       continue;
     }
+    if (isOverBudget()) {
+      if ((item.spanProb ?? 0) >= 0.55) {
+        present.push({ ...cleanItem, confidence: Number(Math.min(0.85, item.spanProb).toFixed(3)) });
+        if (spanIndices) spanIndices.forEach((si) => verifiedPosSpanIndices.add(si));
+      }
+      continue;
+    }
     const confidence = await verifyNoulItem(cleanItem, verifyPresentPrompt, 'Does the clinical note state or clearly indicate');
     if (confidence >= 0.45) {
       present.push({ ...cleanItem, confidence });
@@ -1301,12 +1365,15 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     }
   }
 
-  // Runner-up rescue for any non-pain present span whose primary candidates failed noul()
-  for (let si = 0; si < posSpans.length; si += 1) {
-    if (verifiedPosSpanIndices.has(si)) continue;
-    const runners = posRunnerUpBySpan[si].sort((a, b) => b.prob - a.prob).slice(0, 6);
-    for (const r of runners) {
-      const meta = DDXPLUS_KB.evidences[r.code];
+  // Bounded runner-up rescue: at most Top-1 strong runner per unverified span (within time budget)
+  if (!isOverBudget()) {
+    for (let si = 0; si < posSpans.length; si += 1) {
+      if (verifiedPosSpanIndices.has(si) || isOverBudget()) continue;
+      const topRunner = posRunnerUpBySpan[si]
+        .filter((r) => r.prob >= 0.28)
+        .sort((a, b) => b.prob - a.prob)[0];
+      if (!topRunner) continue;
+      const meta = DDXPLUS_KB.evidences[topRunner.code];
       if (!meta || present.some((p) => p.code === meta.code)) continue;
       const confidence = await verifyNoulItem(
         { code: meta.code, label: meta.label },
@@ -1318,12 +1385,11 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
           code: meta.code,
           baseCode: meta.code,
           label: meta.label,
-          span: r.span,
+          span: topRunner.span,
           source: 'system_one',
           confidence
         });
         verifiedPosSpanIndices.add(si);
-        break;
       }
     }
   }
@@ -1331,8 +1397,8 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   const verifyAbsentPrompt =
     'Verify whether the clinical note explicitly denies or rules out the specified symptom. Answer strictly A or B.';
   const absent = [];
-  for (const item of [...candidateAbsent.values()].slice(0, 8)) {
-    if (present.some((p) => p.code === item.code)) continue;
+  for (const item of [...candidateAbsent.values()].slice(0, 6)) {
+    if (present.some((p) => p.code === item.code) || isOverBudget()) continue;
     const confidence = await verifyNoulItem(item, verifyAbsentPrompt, 'Does the clinical note explicitly deny or rule out', true);
     if (confidence >= 0.45) {
       absent.push({ ...item, confidence });
@@ -1341,7 +1407,8 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
 
   const antecedents = [];
   const verifiedAntSpanIndices = new Set();
-  for (const item of [...candidateAntecedents.values()].slice(0, 8)) {
+  for (const item of [...candidateAntecedents.values()].slice(0, 6)) {
+    if (isOverBudget()) break;
     const confidence = await verifyNoulItem(item, verifyPresentPrompt, 'Does the clinical note state or clearly indicate');
     if (confidence >= 0.45) {
       antecedents.push({ ...item, confidence });
@@ -1349,12 +1416,12 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     }
   }
 
-  // Context-disambiguated grounding for Stage 1 exposures_or_triggers + any unmapped antecedent span
+  // Context-disambiguated grounding for Stage 1 exposures_or_triggers (bounded to 2 triggers & Top-1/Top-2 chunks)
   const contextTriggers = [
     ...triggerSpans.map((phrase) => ({ phrase, isAntecedentFallback: false })),
-    ...antSpans.filter((_, si) => !verifiedAntSpanIndices.has(si)).map((phrase) => ({ phrase, isAntecedentFallback: true }))
-  ];
-  if (contextTriggers.length > 0) {
+    ...antSpans.filter((_, si) => !verifiedAntSpanIndices.has(si)).slice(0, 1).map((phrase) => ({ phrase, isAntecedentFallback: true }))
+  ].slice(0, 2);
+  if (contextTriggers.length > 0 && !isOverBudget()) {
     const triggerNoteContext =
       boundedNoteText.length > 900
         ? `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundNoteForContext(boundedNoteText, 855, 0.7)}`
@@ -1363,13 +1430,14 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     const symRouterPrompt =
       'You are a clinical ontology router. Select which symptom group contains the best DDXPlus match for the target clinical phrase, or NONE if none match.';
     for (const { phrase } of contextTriggers) {
+      if (isOverBudget()) break;
       const rRes = await runSingleDirectChoice(
         triggerNoteContext,
         `Exposure or trigger phrase in note: ${JSON.stringify(phrase)}\nWhich symptom/exposure group could this correspond to?`,
         symRouterOpts,
         { systemPrompt: symRouterPrompt, optionsInSystem: true, cachePrompt: true }
       );
-      for (const ci of selectTopChunks(rRes.probabilities, gbnf.symChunks.length, 3, 3)) {
+      for (const ci of selectTopChunks(rRes.probabilities, gbnf.symChunks.length, 1, 2)) {
         const chunk = gbnf.symChunks[ci];
         const chunkOptions = [
           ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),

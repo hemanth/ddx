@@ -294,7 +294,7 @@ function nextRequestId(prefix = 'req') {
 }
 
 function defaultWorkerUrl() {
-  return new URL('./openjev-worker.js?v=5', import.meta.url).href;
+  return new URL('./openjev-worker.js?v=6', import.meta.url).href;
 }
 
 function isFatalErrorPayload(data) {
@@ -326,6 +326,7 @@ function terminateAndRejectWorker(err, { isSuperseded = false } = {}) {
   }
   for (const [reqId, entry] of pendingRequests.entries()) {
     pendingRequests.delete(reqId);
+    if (entry.timeoutId) clearTimeout(entry.timeoutId);
     entry.reject?.(err);
   }
 }
@@ -353,11 +354,19 @@ function ensureWorker(workerFactory = null) {
       active?.resolve(data);
       return;
     }
+    if (data.type === 'extract_progress') {
+      const reqId = data.requestId;
+      if (reqId && pendingRequests.has(reqId)) {
+        pendingRequests.get(reqId)?.onProgress?.(data);
+      }
+      return;
+    }
     if (data.type === 'extract_result' || data.type === 'evaluated' || data.type === 'result') {
       const reqId = data.requestId;
       if (reqId && pendingRequests.has(reqId)) {
         const entry = pendingRequests.get(reqId);
         pendingRequests.delete(reqId);
+        if (entry.timeoutId) clearTimeout(entry.timeoutId);
         entry.resolve(data);
       }
       return;
@@ -375,6 +384,7 @@ function ensureWorker(workerFactory = null) {
         if (reqId && pendingRequests.has(reqId)) {
           const entry = pendingRequests.get(reqId);
           pendingRequests.delete(reqId);
+          if (entry.timeoutId) clearTimeout(entry.timeoutId);
           entry.reject(err);
         }
         terminateAndRejectWorker(err);
@@ -384,6 +394,7 @@ function ensureWorker(workerFactory = null) {
       if (reqId && pendingRequests.has(reqId)) {
         const entry = pendingRequests.get(reqId);
         pendingRequests.delete(reqId);
+        if (entry.timeoutId) clearTimeout(entry.timeoutId);
         entry.reject(err);
       } else if (pendingLoad) {
         const active = pendingLoad;
@@ -491,7 +502,15 @@ export async function extractClinicalFindingsInBrowser({
   const worker = ensureWorker(workerFactory);
   const requestId = nextRequestId('extract');
   const res = await new Promise((resolve, reject) => {
-    pendingRequests.set(requestId, { resolve, reject });
+    const timeoutId = setTimeout(() => {
+      if (!pendingRequests.has(requestId)) return;
+      pendingRequests.delete(requestId);
+      const err = new Error('System One HPI extraction timed out (75s). Worker reset to free memory — try Qwen3-0.6B or retry.');
+      err.fatal = true;
+      terminateAndRejectWorker(err);
+      reject(err);
+    }, 75000);
+    pendingRequests.set(requestId, { resolve, reject, onProgress, timeoutId });
     try {
       worker.postMessage({
         type: 'extract_findings',
@@ -501,6 +520,7 @@ export async function extractClinicalFindingsInBrowser({
         sex
       });
     } catch (err) {
+      clearTimeout(timeoutId);
       pendingRequests.delete(requestId);
       terminateAndRejectWorker(err);
       reject(err);
