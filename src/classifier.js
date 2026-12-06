@@ -7,7 +7,9 @@ import {
   OUT_OF_CATALOG_ID,
   analyzePatientEncounter,
   computeClinicalEsiLevel,
-  resolveClinicalOrderSet
+  resolveClinicalOrderSet,
+  calibrateDiagnosticCertainty,
+  resolveClinicalRoutingGate
 } from '../public/symptom-matcher.js';
 
 function resolveApiKey() {
@@ -307,7 +309,11 @@ export function evaluateLocalClinicalFallback(telemetry, payload) {
   const isInf = infectiousIds.has(top.id);
   const hasCp = top.organSystem === 'cardiovascular' || top.organSystem === 'respiratory_pulmonary' || cdrs.hasCriticalRedFlag;
 
-  const primaryConf = Number(Math.min(0.99, Math.max(0.52, diagProbs[top.id] * 1.18)).toFixed(4));
+  const primaryConf = calibrateDiagnosticCertainty({
+    winner: top,
+    rawConfidence: Math.min(0.98, diagProbs[top.id] * 1.1),
+    telemetry
+  });
 
   return {
     primary_diagnosis: {
@@ -991,18 +997,19 @@ export async function classifySymptomsWithTypeSafe(patientInput, options = {}) {
     telemetry,
     evidences: telemetry.normalizedFeatures?.featureTokens || []
   });
-  const primaryConfidence = Number((diagChoice?.confidence ?? 0.85).toFixed(3));
-  let routingGate = 'AUTO_VERIFIED_DIFFERENTIAL';
-  if (
-    esiLevel <= 2 ||
-    winner.ddxSeverity <= 2 ||
-    cdrs?.hasCriticalRedFlag ||
-    (rawAnswers.red_flag_emergency_present?.noul >= 0.7 && esiLevel <= 3)
-  ) {
-    routingGate = 'RED_FLAG_EMERGENCY_ESCALATION';
-  } else if (primaryConfidence < 0.65 || telemetry.activeInquiry.differentialEntropyBits > 1.85) {
-    routingGate = 'ACTIVE_INQUIRY_REQUIRED';
-  }
+  const primaryConfidence = calibrateDiagnosticCertainty({
+    winner,
+    rawConfidence: diagChoice?.confidence,
+    telemetry
+  });
+  const routingGate = resolveClinicalRoutingGate({
+    winner,
+    cdrs,
+    esiLevel,
+    primaryConfidence,
+    telemetry,
+    redFlagNoul: rawAnswers.red_flag_emergency_present?.noul ?? 0
+  });
 
   return {
     engine: {

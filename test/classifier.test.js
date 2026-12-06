@@ -14,7 +14,9 @@ import {
   scoreAllPathologies,
   analyzePatientEncounter,
   computeClinicalEsiLevel,
-  resolveClinicalOrderSet
+  resolveClinicalOrderSet,
+  calibrateDiagnosticCertainty,
+  resolveClinicalRoutingGate
 } from '../public/symptom-matcher.js';
 import { createAppServer } from '../server.mjs';
 import {
@@ -1953,4 +1955,126 @@ test('M3 Regression: src/classifier.js reconstructStructuredEvidences clears sta
     `Explicitly denied E_53 must suppress prior E_54..E_59 tokens, got ${JSON.stringify(gatedByParent.telemetry.normalizedFeatures.baseCodes)}`
   );
   assert.ok(gatedByParent.telemetry.normalizedFeatures.absentCodes.includes('E_53'));
+});
+
+test('Sparse certainty calibration & diagnostic specificity: back pain + bloating + lack of sleep never ranks Inguinal hernia #1 or prints 99% certainty', async () => {
+  // 1. Sparse 3-finding input (bloating + lumbar back pain, no groin/scrotal bulge/Valsalva)
+  const sparse3 = analyzePatientEncounter({
+    evidences: ['E_30', 'E_53', 'E_55_@_V_40'],
+    age: 45,
+    sex: 'M'
+  });
+  assert.notEqual(
+    sparse3.differentialShortlist[0].id,
+    'inguinal_hernia',
+    'Inguinal hernia must NOT rank #1 on bloating + lumbar back pain without groin/scrotal anchors'
+  );
+  const herniaRow = sparse3.allPathologyScores.find((c) => c.id === 'inguinal_hernia');
+  assert.equal(herniaRow.missingPathognomonicAnchor, true);
+  assert.ok(
+    ['gerd', 'pancreatic_neoplasm', 'anemia'].includes(sparse3.differentialShortlist[0].id),
+    `Expected clinically sensible GI/constitutional top differential, got ${sparse3.differentialShortlist[0].id}`
+  );
+  assert.ok(
+    sparse3.activeInquiry.differentialEntropyBits > 1.85,
+    `Expected high entropy on sparse 3-finding input, got ${sparse3.activeInquiry.differentialEntropyBits}`
+  );
+  assert.ok(sparse3.activeInquiry.nextBestQuestions.length >= 3);
+
+  // Even if an LLM outputs 0.99 raw 1-token logit softmax, certainty MUST be damped and trigger ACTIVE_INQUIRY_REQUIRED
+  const dampedCert3 = calibrateDiagnosticCertainty({
+    winner: sparse3.differentialShortlist[0],
+    rawConfidence: 0.99,
+    telemetry: sparse3
+  });
+  assert.ok(dampedCert3 < 0.56, `Expected sparse 3-finding certainty < 0.56 even with 0.99 raw LLM conf, got ${dampedCert3}`);
+  const gate3 = resolveClinicalRoutingGate({
+    winner: sparse3.differentialShortlist[0],
+    cdrs: sparse3.clinicalDecisionRules,
+    esiLevel: sparse3.clinicalDecisionRules.estimatedEsiLevel,
+    primaryConfidence: dampedCert3,
+    telemetry: sparse3,
+    redFlagNoul: 0.85
+  });
+  assert.equal(gate3, 'ACTIVE_INQUIRY_REQUIRED');
+
+  // 2. Sparse 4-finding input (+ E_89 non-restorative sleep / fatigue)
+  const sparse4 = analyzePatientEncounter({
+    evidences: ['E_30', 'E_53', 'E_55_@_V_40', 'E_89'],
+    age: 45,
+    sex: 'F'
+  });
+  assert.notEqual(sparse4.differentialShortlist[0].id, 'inguinal_hernia');
+  const dampedCert4 = calibrateDiagnosticCertainty({
+    winner: sparse4.differentialShortlist[0],
+    rawConfidence: 0.99,
+    telemetry: sparse4
+  });
+  assert.ok(dampedCert4 < 0.58, `Expected sparse 4-finding certainty < 0.58, got ${dampedCert4}`);
+
+  // 3. Node classifySymptomsWithTypeSafe + Cloudflare classify.js parity with mocked 99%-overconfident LLM response
+  const overconfidentMockClient = {
+    async systemOne({ questions }) {
+      const topId = Object.keys(questions.primary_diagnosis.criteria)[0];
+      return {
+        model: 'jev-mock-overconfident',
+        answers: {
+          primary_diagnosis: { type: 'choice', choice: topId, confidence: 0.99, probabilities: { [topId]: 0.99 } },
+          organ_system: { type: 'choice', choice: 'gastrointestinal_thoracic', confidence: 0.95, probabilities: { gastrointestinal_thoracic: 0.95 } },
+          esi_triage_tier: { type: 'choice', choice: 'esi_3_urgent', confidence: 0.9 },
+          diagnostic_workup_pathway: { type: 'choice', choice: 'gi_endoscopy_contrast_ct', confidence: 0.9 },
+          acuity_severity_score: { type: 'score', score: 1.0, confidence: 0.8 },
+          evidence_specificity_score: { type: 'score', score: 0.6, confidence: 0.8 },
+          red_flag_emergency_present: { type: 'noul', noul: 0.82 },
+          cardiopulmonary_instability_risk: { type: 'noul', noul: 0.1 },
+          infectious_transmissible_etiology: { type: 'noul', noul: 0.05 },
+          pathognomonic_cluster_verified: { type: 'noul', noul: 0.2 }
+        }
+      };
+    }
+  };
+
+  const nodeRes = await classifySymptomsWithTypeSafe(
+    { evidences: ['E_30', 'E_53', 'E_55_@_V_40'], age: 45, sex: 'M' },
+    { client: overconfidentMockClient }
+  );
+  assert.notEqual(nodeRes.winner.id, 'inguinal_hernia');
+  assert.ok(nodeRes.routing.primaryConfidence < 0.56, `Node primaryConfidence must be damped, got ${nodeRes.routing.primaryConfidence}`);
+  assert.equal(nodeRes.routing.gate, 'ACTIVE_INQUIRY_REQUIRED');
+
+  const cloudReq = new Request('https://h3manth.com/ai/ddx/api/classify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      evidences: ['E_30', 'E_53', 'E_55_@_V_40'],
+      age: 45,
+      sex: 'M',
+      qmrOnly: true
+    })
+  });
+  const cloudResp = await cloudOnRequestPost({ request: cloudReq, env: {} });
+  assert.equal(cloudResp.status, 200);
+  const cloudJson = await cloudResp.json();
+  assert.notEqual(cloudJson.winner.id, 'inguinal_hernia');
+  assert.equal(cloudJson.winner.id, sparse3.differentialShortlist[0].id);
+  assert.ok(cloudJson.routing.primaryConfidence < 0.56, `Cloudflare primaryConfidence must be damped, got ${cloudJson.routing.primaryConfidence}`);
+  assert.equal(cloudJson.routing.gate, 'ACTIVE_INQUIRY_REQUIRED');
+
+  // 4. Positive control: true Inguinal hernia with groin/iliac/scrotal pain + bulge + Valsalva stays #1 at high certainty
+  const trueHernia = await classifySymptomsWithTypeSafe(
+    {
+      evidences: ['E_30', 'E_53', 'E_55_@_V_87', 'E_55_@_V_99', 'E_129', 'E_133_@_V_87', 'E_135_@_V_12', 'E_221'],
+      age: 45,
+      sex: 'M'
+    },
+    { qmrOnly: true }
+  );
+  assert.equal(trueHernia.winner.id, 'inguinal_hernia');
+  assert.equal(trueHernia.winner.missingPathognomonicAnchor, false);
+  assert.ok(trueHernia.routing.primaryConfidence >= 0.85, `True inguinal hernia certainty should remain high, got ${trueHernia.routing.primaryConfidence}`);
+
+  // 5. Parity check: symptoms-classifer and h3manth-apps symptom-matcher.js are byte-identical
+  const localMatcher = fs.readFileSync(path.join(REPO_ROOT, 'public', 'symptom-matcher.js'), 'utf8');
+  const cloudMatcher = fs.readFileSync('/Users/lika/labs/h3manth-apps/public/ai/ddx/symptom-matcher.js', 'utf8');
+  assert.equal(localMatcher, cloudMatcher, 'public/symptom-matcher.js and h3manth-apps/public/ai/ddx/symptom-matcher.js must stay in 100% parity');
 });

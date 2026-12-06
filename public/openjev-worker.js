@@ -95,12 +95,16 @@ export function getWllamaLoadOptions(
     n_threads,
     n_parallel: OPENJEV_WLLAMA_DEFAULTS.n_parallel,
     kv_unified: OPENJEV_WLLAMA_DEFAULTS.kv_unified,
+    n_ctx_checkpoints: 0,
+    n_cache_reuse: 16,
+    flash_attn: hasWebGPU,
+    swa_full: false,
+    warmup: false,
     n_gpu_layers: hasWebGPU ? 999 : 0,
     reasoning: false,
     reasoning_budget_tokens: 0,
     reasoning_format: 'none',
-    default_template_kwargs: { enable_thinking: false },
-    cache_prompt: false
+    default_template_kwargs: { enable_thinking: false }
   };
 }
 
@@ -264,6 +268,7 @@ function buildOrganChoiceBuckets(items, kb, isAntecedent = false) {
     const preview = list.slice(0, 8).map((x) => x.label).join('; ');
     buckets.push({
       key: sysKey,
+      label: sysLabel,
       description: `${sysLabel} (e.g., ${preview})`,
       items: list
     });
@@ -272,6 +277,7 @@ function buildOrganChoiceBuckets(items, kb, isAntecedent = false) {
     fallbackList.sort((a, b) => (b.globalFrequency || 0) - (a.globalFrequency || 0));
     buckets.push({
       key: 'general_other',
+      label: 'General / Other',
       description: `General / Other: ${fallbackList.slice(0, 8).map((x) => x.label).join('; ')}`,
       items: fallbackList
     });
@@ -286,20 +292,29 @@ export const labelsFor = (count) => {
   }
   return Array.from({ length: n }, (_, i) => String.fromCharCode(65 + i));
 };
-const formatEvidenceOption = (ev) => {
-  const lbl = String(ev?.label || '').trim();
-  const q = String(ev?.question || '').trim();
-  if (!q) return lbl;
-  const lLow = lbl.toLowerCase();
-  const qLow = q.toLowerCase();
-  if (qLow.includes(lLow)) return q;
-  if (lLow.includes(qLow.replaceAll('?', ''))) return lbl;
-  return `${lbl} — ${q}`;
-};
-function chunkArray(items, chunkSize = 16) {
+const formatEvidenceOption = (ev) => String(ev?.label || ev?.question || '').trim();
+const formatRouterLabel = (label) =>
+  String(label || '')
+    .replace(/\s*\([^)]*\)/g, '')
+    .trim();
+function buildSemanticChunks(buckets, maxChunkSize = 19) {
   const chunks = [];
-  for (let i = 0; i < items.length; i += chunkSize) {
-    chunks.push(items.slice(i, i + chunkSize));
+  const overflow = [];
+  for (const bucket of buckets || []) {
+    const items = bucket.items || [];
+    if (items.length <= maxChunkSize) {
+      if (items.length > 0) chunks.push({ key: bucket.key, label: bucket.label || bucket.key, items });
+    } else {
+      chunks.push({ key: bucket.key, label: bucket.label || bucket.key, items: items.slice(0, maxChunkSize) });
+      overflow.push(...items.slice(maxChunkSize));
+    }
+  }
+  for (let i = 0; i < overflow.length; i += maxChunkSize) {
+    chunks.push({
+      key: `other_${Math.floor(i / maxChunkSize)}`,
+      label: 'Other / General',
+      items: overflow.slice(i, i + maxChunkSize)
+    });
   }
   return chunks;
 }
@@ -474,15 +489,24 @@ async function runSingleDirectChoice(stateText, questionText, optionItems, syste
   const grammar = `root ::= ${labels.map((l) => `"${l}"`).join(' | ')}`;
   const baseSystem =
     opts.systemPrompt ||
-    'Make the requested clinical decision from the supplied state and allowed options. Follow the output format exactly.';
+    'Clinical classifier. Reply with one option letter.';
 
-  // When optionsInSystem is set, keep fixed chunk options in systemPrompt and State before Question so KV-cache spans reuse prefix
-  const systemContent = opts.optionsInSystem
-    ? `${baseSystem}\n\nAllowed options:\n${optionLines}`
-    : baseSystem;
-  const userContent = opts.optionsInSystem
-    ? `State:\n${stateText}\n\nQuestion:\n${questionText}\n\nReply with exactly one option letter from: ${labels.join(', ')}.`
-    : `State:\n${stateText}\n\nQuestion:\n${questionText}\n\nAllowed options:\n${optionLines}\n\nReply with exactly one option letter from: ${labels.join(', ')}.`;
+  // Prefix-caching layout:
+  // - stateInSystem: pins shared clinical State in system message so all 10 evaluateClinicalState primitives prefill once.
+  // - optionsInSystem: pins fixed chunk/router options in system message so multiple spans share one prefill.
+  let systemContent = baseSystem;
+  let userContent;
+  if (opts.stateInSystem) {
+    systemContent = `${baseSystem}\n\nState:\n${stateText}`;
+    userContent = `Q: ${questionText}\n${optionLines}\nLetter:`;
+  } else if (opts.optionsInSystem) {
+    systemContent = `${baseSystem}\n\nOptions:\n${optionLines}`;
+    userContent = stateText
+      ? `${stateText}\nQ: ${questionText}\nLetter:`
+      : `Q: ${questionText}\nLetter:`;
+  } else {
+    userContent = `State:\n${stateText}\nQ: ${questionText}\n${optionLines}\nLetter:`;
+  }
 
   const completionReq = {
     messages: [
@@ -535,12 +559,12 @@ async function runSingleDirectChoice(stateText, questionText, optionItems, syste
   };
 }
 
-async function runSingleDirectScore(stateText, questionText, levelDescriptions) {
+async function runSingleDirectScore(stateText, questionText, levelDescriptions, systemPromptOrOpts = null) {
   const optionItems = levelDescriptions.map((desc, idx) => ({
     key: String(idx),
     description: desc
   }));
-  const res = await runSingleDirectChoice(stateText, questionText, optionItems);
+  const res = await runSingleDirectChoice(stateText, questionText, optionItems, systemPromptOrOpts);
   const probabilities = optionItems.map((opt) => Number((res.probabilities[opt.key] ?? 0).toFixed(4)));
   const expectedScore = probabilities.reduce((acc, p, idx) => acc + idx * p, 0);
   const maxP = Math.max(...probabilities);
@@ -585,16 +609,13 @@ async function runGbnfJsonCompletion(systemContent, userContent, grammar, maxTok
 let cachedStage2Grammars = null;
 function getStage2GbnfResources() {
   if (cachedStage2Grammars) return cachedStage2Grammars;
-  const symUnion = buildGbnfStringUnion(CATALOG.scalarSymptoms.map((s) => s.label));
   const activeSitePool = CATALOG.activePainSites.length > 0 ? CATALOG.activePainSites : CATALOG.painSites;
   const siteUnion = buildGbnfStringUnion(activeSitePool.map((s) => s.label));
-  const antUnion = buildGbnfStringUnion(CATALOG.antecedents.map((s) => s.label));
 
   cachedStage2Grammars = {
-    symChunks: chunkArray(CATALOG.scalarSymptoms, 16),
-    antChunks: chunkArray(CATALOG.antecedents, 16),
+    symChunks: buildSemanticChunks(CATALOG.symptomChoiceBuckets, 19),
+    antChunks: buildSemanticChunks(CATALOG.antecedentChoiceBuckets, 19),
     siteListText: activeSitePool.map((s) => s.label).join(', '),
-    symUnion,
     siteUnion
   };
   return cachedStage2Grammars;
@@ -871,10 +892,10 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
 
   try {
     const s1 = await runGbnfJsonCompletion(
-      'You are a clinical NLP extraction engine. Decompose every finding in the patient note into concise, deduplicated atomic clinical phrases in strict JSON (do not repeat identical phrases).',
-      `${noteContext}\n\nExtract JSON arrays:\n- present_symptoms: every affirmed current symptom or complaint (both pain and non-pain symptoms)\n- pain_locations: anatomical body parts where pain or physical discomfort is felt ([] if none)\n- pain_radiations: body parts where pain radiates ([] if none)\n- antecedents: chronic conditions, past medical history, known allergies, smoking, or travel ([] if none)\n- exposures_or_triggers: any recent food/substance ingested, allergen contact, medication, or trigger right before symptom onset ([] if none)\n- denied_findings: every symptom explicitly denied, absent, or negated in the note, such as "denies X", "no X", or "without X" ([] if none)`,
+      'Clinical NLP extractor. Decompose every finding in the note into concise, deduplicated atomic phrases in JSON.',
+      `${noteContext}\n\nExtract JSON arrays ([] if none):\n- present_symptoms: affirmed current symptoms\n- pain_locations: anatomical sites of pain/discomfort\n- pain_radiations: sites where pain radiates\n- antecedents: chronic conditions, PMH, allergies, smoking, travel\n- exposures_or_triggers: recent food/allergen/medication/trigger before onset\n- denied_findings: explicitly denied/absent symptoms`,
       stage1Grammar,
-      180
+      140
     );
     if (s1?.parsed && typeof s1.parsed === 'object') {
       decomposed = {
@@ -922,25 +943,38 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   const isFallbackFullNote = posSpans.length === 1 && (posSpans[0] === cleanNarrative || posSpans[0] === boundedNoteText);
 
   const buildRouterOpts = (chunks, noneDesc) => [
-    ...chunks.map((ch, idx) => ({
-      key: String(idx),
-      description: ch.map((ev) => ev.label).join('; ')
-    })),
+    ...chunks.map((ch, idx) => {
+      const items = ch.items || ch;
+      const preview = items.slice(0, 8).map((ev) => formatRouterLabel(ev.label)).join(', ');
+      const header = ch.label ? `${ch.label}: ` : '';
+      return {
+        key: String(idx),
+        description: `${header}${preview}`
+      };
+    }),
     { key: 'NONE', description: noneDesc }
   ];
 
   const selectTopChunks = (routerProbs, numChunks, minTop = 1, maxTop = 2) => {
+    const noneProb = routerProbs.NONE ?? 0;
     const ranked = Array.from({ length: numChunks }, (_, idx) => ({
       idx,
       prob: routerProbs[String(idx)] ?? 0
     })).sort((a, b) => b.prob - a.prob);
+    if (ranked.length === 0) return [];
+    // Skip chunk scan when router strongly indicates the span has no DDXPlus concept
+    if (noneProb >= 0.55 && ranked[0].prob < 0.25) return [];
     if (ranked.length <= minTop) return ranked.map((r) => r.idx);
-    const k = ranked[0].prob >= 0.55 ? minTop : maxTop;
+    const needSecond =
+      ranked[0].prob < 0.38 &&
+      ranked[1].prob >= 0.22 &&
+      ranked[1].prob >= ranked[0].prob * 0.55;
+    const k = needSecond ? maxTop : minTop;
     return ranked.slice(0, k).map((r) => r.idx);
   };
 
   const symChunkSystemPrompt =
-    'You are a clinical ontology mapper. Match the target clinical phrase (ignoring negation words like "no" or "denies") to the single best matching DDXPlus option below, or choose NONE if no option matches that specific phrase.';
+    'You are a clinical ontology mapper. Match the target phrase (ignoring negation words) to the single best DDXPlus option below, or NONE.';
 
   const posPrimaryBySpan = posSpans.map(() => []);
   const posRunnerUpBySpan = posSpans.map(() => []);
@@ -960,13 +994,13 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
           posChunkAssignments.set(ci, [0]);
         }
       } else {
-        const symRouterOpts = buildRouterOpts(gbnf.symChunks, 'None of these symptom groups match');
+        const symRouterOpts = buildRouterOpts(gbnf.symChunks, 'None match');
         const symRouterPrompt =
-          'You are a clinical ontology router. Select which symptom group contains the best DDXPlus match for the target clinical phrase, or NONE if none match.';
+          'Clinical ontology router. Pick the symptom group containing the best DDXPlus match for the phrase, or NONE.';
         for (let si = 0; si < posSpans.length; si += 1) {
           const rRes = await runSingleDirectChoice(
-            'Task: Route one affirmed clinical symptom phrase to the matching DDXPlus group.',
-            `Affirmed phrase: ${JSON.stringify(posSpans[si])}\nWhich symptom group contains the matching concept?`,
+            '',
+            `Affirmed symptom: ${JSON.stringify(posSpans[si])}`,
             symRouterOpts,
             { systemPrompt: symRouterPrompt, optionsInSystem: true, cachePrompt: true }
           );
@@ -977,8 +1011,8 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         }
         for (let si = 0; si < negSpans.length; si += 1) {
           const rRes = await runSingleDirectChoice(
-            'Task: Route one denied clinical symptom phrase (ignoring negation words) to the matching DDXPlus group.',
-            `Denied phrase: ${JSON.stringify(negSpans[si])}\nWhich symptom group contains the concept being denied?`,
+            '',
+            `Denied symptom (ignore negation): ${JSON.stringify(negSpans[si])}`,
             symRouterOpts,
             { systemPrompt: symRouterPrompt, optionsInSystem: true, cachePrompt: true }
           );
@@ -993,16 +1027,16 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         const posSIs = posChunkAssignments.get(ci) || [];
         const negSIs = negChunkAssignments.get(ci) || [];
         if (posSIs.length === 0 && negSIs.length === 0) continue;
-        const chunk = gbnf.symChunks[ci];
+        const chunk = gbnf.symChunks[ci].items || gbnf.symChunks[ci];
         const chunkOptions = [
           ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
-          { key: 'NONE', description: 'None of the above match this phrase' }
+          { key: 'NONE', description: 'None match' }
         ];
         for (const si of posSIs) {
           const spanPhrase = posSpans[si];
           const res = await runSingleDirectChoice(
-            'Task: Map one isolated affirmed symptom/exposure phrase to the best matching DDXPlus option.',
-            `Affirmed phrase: ${JSON.stringify(spanPhrase)}\nSelect the single best matching DDXPlus option (or NONE).`,
+            '',
+            `Affirmed symptom: ${JSON.stringify(spanPhrase)}`,
             chunkOptions,
             { systemPrompt: symChunkSystemPrompt, optionsInSystem: true, cachePrompt: true }
           );
@@ -1017,8 +1051,8 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         for (const si of negSIs) {
           const spanPhrase = negSpans[si];
           const res = await runSingleDirectChoice(
-            'Task: Map one isolated denied/ruled-out symptom phrase (ignoring negation words) to the DDXPlus concept being denied.',
-            `Denied symptom explicitly ruled out: ${JSON.stringify(spanPhrase)}\nWhich DDXPlus concept is being denied/ruled out (or NONE)?`,
+            '',
+            `Denied symptom (concept ruled out): ${JSON.stringify(spanPhrase)}`,
             chunkOptions,
             { systemPrompt: symChunkSystemPrompt, optionsInSystem: true, cachePrompt: true }
           );
@@ -1137,16 +1171,16 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       boundedNoteText.length > 1400
         ? `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundNoteForContext(boundedNoteText, 1205, 0.75)}`
         : verifyNoteContext;
-    const sitePrompt = `${siteNoteContext}\n\nMap each pain location to 1-2 matching anatomical labels from the allowed DDXPlus anatomical site list below:\n${locLines}${radLine}\n\nClinical anatomy convention: trunk/back pain corresponds to thoracic spine, posterior chest wall, or scapula (not head/neck unless head/neck pain is stated); abdominal pain corresponds to belly, flank, epigastric, hypochondrium, or iliac fossa.\n\nAllowed DDXPlus anatomical sites:\n${gbnf.siteListText}`;
+    const sitePrompt = `${siteNoteContext}\n\nMap each pain location to 1-2 exact labels from the allowed sites:\n${locLines}${radLine}\nConvention: trunk/back -> thoracic spine, posterior chest wall, or scapula (not head/neck unless head/neck pain is stated); abdomen -> belly, flank, epigastric, hypochondrium, or iliac fossa.\n\nAllowed sites:\n${gbnf.siteListText}`;
 
     emitStage(3, 'Stage 3/4 · Mapping anatomy & history...');
     await yieldTurn();
     try {
       const s2b = await runGbnfJsonCompletion(
-        'You are a clinical anatomy mapper. Map each listed pain location to 1-2 exact labels from the provided DDXPlus site list in valid JSON.',
+        'You are a clinical anatomy mapper. Map each pain location to 1-2 exact labels from the allowed DDXPlus site list in JSON.',
         sitePrompt,
         siteGrammar,
-        120
+        48
       );
       for (let i = 0; i < locationPhrases.length; i += 1) {
         const spanPhrase = locationPhrases[i];
@@ -1184,25 +1218,19 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
 
   // Stage 2C: Coarse-to-Fine 1-token choice() grounding for Antecedents (ev.label router -> Top-2 chunks, fallback to remaining if unmapped)
   if (antSpans.length > 0) {
-    const antRouterOpts = [
-      ...gbnf.antChunks.map((ch, idx) => ({
-        key: String(idx),
-        description: ch.map((ev) => ev.label).join('; ')
-      })),
-      { key: 'NONE', description: 'None of these medical history groups match' }
-    ];
+    const antRouterOpts = buildRouterOpts(gbnf.antChunks, 'None match');
     const antRouterPrompt =
-      'You are a clinical medical-history router. Select which antecedent group contains the best DDXPlus match for the target phrase, or NONE if none match.';
+      'You are a clinical medical-history router. Pick the antecedent group matching the phrase, or NONE.';
     const antSystemPrompt =
-      'You are a clinical medical-history mapper. Match the target medical history, chronic condition, risk factor, or exposure phrase to the single best matching DDXPlus antecedent option below, or choose NONE if no option matches.';
+      'You are a clinical medical-history mapper. Match the target medical history/risk phrase to the single best DDXPlus antecedent option below, or NONE.';
     const antPrimaryBySpan = antSpans.map(() => []);
     const antCheckedBySpan = antSpans.map(() => new Set());
     try {
       const antChunkAssignments = new Map();
       for (let si = 0; si < antSpans.length; si += 1) {
         const rRes = await runSingleDirectChoice(
-          'Task: Route one medical history / risk factor phrase to the matching DDXPlus antecedent group.',
-          `Target phrase: ${JSON.stringify(antSpans[si])}\nWhich antecedent group contains the matching concept?`,
+          '',
+          `History/risk phrase: ${JSON.stringify(antSpans[si])}`,
           antRouterOpts,
           { systemPrompt: antRouterPrompt, optionsInSystem: true, cachePrompt: true }
         );
@@ -1215,16 +1243,16 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       for (let ci = 0; ci < gbnf.antChunks.length; ci += 1) {
         const sis = antChunkAssignments.get(ci) || [];
         if (sis.length === 0) continue;
-        const chunk = gbnf.antChunks[ci];
+        const chunk = gbnf.antChunks[ci].items || gbnf.antChunks[ci];
         const chunkOptions = [
           ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
-          { key: 'NONE', description: 'None of the above match this medical history phrase' }
+          { key: 'NONE', description: 'None match' }
         ];
         for (const si of sis) {
           const spanPhrase = antSpans[si];
           const res = await runSingleDirectChoice(
-            'Task: Map one isolated medical history / risk factor phrase to the best matching DDXPlus antecedent option.',
-            `Target medical history / risk factor phrase: ${JSON.stringify(spanPhrase)}\nSelect the best matching DDXPlus antecedent option (or NONE).`,
+            '',
+            `History/risk phrase: ${JSON.stringify(spanPhrase)}`,
             chunkOptions,
             { systemPrompt: antSystemPrompt, optionsInSystem: true, cachePrompt: true }
           );
@@ -1251,7 +1279,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
           if (isOverBudget()) break;
           const sis = unmappedAntSIs.filter((si) => !antCheckedBySpan[si].has(ci) && antCheckedBySpan[si].size < 3);
           if (sis.length === 0) continue;
-          const chunk = gbnf.antChunks[ci];
+          const chunk = gbnf.antChunks[ci].items || gbnf.antChunks[ci];
           const chunkOptions = [
             ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
             { key: 'NONE', description: 'None of the above match this medical history phrase' }
@@ -1438,7 +1466,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         { systemPrompt: symRouterPrompt, optionsInSystem: true, cachePrompt: true }
       );
       for (const ci of selectTopChunks(rRes.probabilities, gbnf.symChunks.length, 1, 2)) {
-        const chunk = gbnf.symChunks[ci];
+        const chunk = gbnf.symChunks[ci].items || gbnf.symChunks[ci];
         const chunkOptions = [
           ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
           { key: 'NONE', description: 'None of the above match this phrase' }
@@ -1545,6 +1573,36 @@ export function buildCompactEvaluationState(state) {
   };
 }
 
+function formatEvaluationStateText(state, boundedVignette) {
+  const demo = state?.patient_demographics || {};
+  const lines = [`Patient: ${demo.age ?? '?'}yo ${demo.sex ?? '?'}`];
+  if (boundedVignette) lines.push(`Note: ${boundedVignette}`);
+  const syms = (state?.presenting_symptoms_by_information_content || []).slice(0, 8);
+  if (syms.length) {
+    lines.push(
+      `Present: ${syms.map((s) => (s.details?.length ? `${s.finding} (${s.details.join(', ')})` : s.finding)).join('; ')}`
+    );
+  }
+  const negs = (state?.pertinent_negatives_denied || []).slice(0, 8);
+  if (negs.length) lines.push(`Denied: ${negs.map((n) => n.denied_finding).join('; ')}`);
+  const ants = (state?.medical_history_antecedents || []).slice(0, 6);
+  if (ants.length) lines.push(`History: ${ants.map((a) => a.antecedent).join('; ')}`);
+  const cdr = state?.clinical_decision_rules;
+  if (cdr) {
+    const flags = Array.isArray(cdr.redFlags) && cdr.redFlags.length ? `; RedFlags=${cdr.redFlags.join(', ')}` : '';
+    lines.push(
+      `CDRs: ESI=${cdr.estimatedEsiLevel ?? '?'}, HEART=${cdr.heartPathway?.score ?? 0}, WellsPE=${cdr.wellsPe?.score ?? 0}, CURB65=${cdr.curb65?.score ?? 0}${flags}`
+    );
+  }
+  const shortlist = (state?.qmr_dt_candidate_shortlist || []).slice(0, 6);
+  if (shortlist.length) {
+    lines.push(
+      `Shortlist: ${shortlist.map((c) => `${c.name}(${c.icd10},P=${c.bayesianPosterior ?? c.qmr_dt_posterior ?? 0},S${c.ddxSeverity ?? c.ddx_severity_tier ?? '?'})`).join('; ')}`
+    );
+  }
+  return lines.join('\n');
+}
+
 async function evaluateClinicalState({ requestId = null, state, candidates, organSystems, questions }) {
   if (!engine || !loadedModelId) {
     throw new Error('OpenJev model is not loaded yet. Click "Load OpenJev Model" first.');
@@ -1552,8 +1610,13 @@ async function evaluateClinicalState({ requestId = null, state, candidates, orga
 
   const startedAt = performance.now();
   const { rawVignette, dedupedVignette, compactState } = buildCompactEvaluationState(state);
+  const boundedVignette =
+    typeof dedupedVignette === 'string' && dedupedVignette.length > 800
+      ? boundNoteForContext(dedupedVignette, 805, 0.75)
+      : dedupedVignette;
+  const evalStateText = formatEvaluationStateText(state, boundedVignette);
 
-  const candList = (candidates && candidates.length ? candidates : state?.qmr_dt_candidate_shortlist || DDXPLUS_KB.conditions).slice(0, 12);
+  const candList = (candidates && candidates.length ? candidates : state?.qmr_dt_candidate_shortlist || DDXPLUS_KB.conditions).slice(0, 6);
   const evalMemoKey = buildEvalMemoKey({
     modelId: loadedModelId,
     rawVignette,
@@ -1573,78 +1636,80 @@ async function evaluateClinicalState({ requestId = null, state, candidates, orga
     return cachedEval;
   }
 
+  // Share an identical KV-cached system+State prefix across all 10 primitives so prompt prefill runs ONCE.
+  const evalOpts = { stateInSystem: true, cachePrompt: true };
+
   // 1. primary_diagnosis (choice)
   const diagOptions = candList.map((c) => ({
     key: c.id,
-    description: `${c.name} (ICD-10 ${c.icd10}, ${c.organSystemLabel || c.organ_system || ''}) · QMR-DT Posterior: ${c.bayesianPosterior ?? c.qmr_dt_posterior ?? 0}; Matched Findings: ${(c.matchedSignature || []).map((s) => s.label).join(', ') || (c.matched_findings || []).join(', ')}`
+    description: c.name
   }));
 
   const primaryDiagRes = await runSingleDirectChoice(
-    compactState,
-    'Which diagnosis best accounts for this patient presentation based on symptom information content, antecedents, pertinent negatives, and QMR-DT posteriors?',
-    diagOptions
+    evalStateText,
+    'Primary diagnosis?',
+    diagOptions,
+    evalOpts
   );
 
   // 2. organ_system (choice)
   const sysEntries = Object.entries(organSystems || DDXPLUS_KB.organSystemFamilies);
-  const sysOptions = sysEntries.map(([key, desc]) => ({ key, description: desc }));
+  const sysOptions = sysEntries.map(([key, desc]) => ({
+    key,
+    description: String(desc || key).split('(')[0].trim()
+  }));
   const organSysRes = await runSingleDirectChoice(
-    compactState,
-    'Which primary organ system family governs the pathophysiology of this presentation?',
-    sysOptions
+    evalStateText,
+    'Organ system?',
+    sysOptions,
+    evalOpts
   );
 
   // 3. esi_triage_tier (choice)
   const esiOptions = [
-    { key: 'esi_1_resuscitation', description: 'ESI Level 1 · Immediate life-saving resuscitation required' },
-    { key: 'esi_2_emergent', description: 'ESI Level 2 · High-risk emergent condition requiring rapid ED intervention' },
-    { key: 'esi_3_urgent', description: 'ESI Level 3 · Urgent stable presentation requiring multiple diagnostic resources' },
-    { key: 'esi_4_less_urgent', description: 'ESI Level 4 · Less urgent localized presentation requiring 1 resource' },
-    { key: 'esi_5_non_urgent', description: 'ESI Level 5 · Non-urgent ambulatory care presentation' }
+    { key: 'esi_1_resuscitation', description: 'ESI 1 Resuscitation' },
+    { key: 'esi_2_emergent', description: 'ESI 2 Emergent' },
+    { key: 'esi_3_urgent', description: 'ESI 3 Urgent' },
+    { key: 'esi_4_less_urgent', description: 'ESI 4 Less urgent' },
+    { key: 'esi_5_non_urgent', description: 'ESI 5 Non-urgent' }
   ];
   const esiRes = await runSingleDirectChoice(
-    compactState,
-    'Which Emergency Severity Index (ESI v4) triage level applies to this patient?',
-    esiOptions
+    evalStateText,
+    'ESI triage?',
+    esiOptions,
+    evalOpts
   );
 
   // 4. diagnostic_workup_pathway (choice)
   const workupOptions = [
-    { key: 'ecg_troponin_cath', description: '12-lead ECG, serial high-sensitivity cardiac troponins, and cardiology telemetry' },
-    { key: 'ctpa_chest_imaging', description: 'Chest radiograph (CXR), CT Pulmonary Angiography (CTPA), or thoracic ultrasound' },
-    { key: 'airway_laryngoscopy_abg', description: 'Immediate airway stabilization, pulse oximetry, lateral neck/bronchodilator assessment, or laryngoscopy' },
-    { key: 'neuro_emg_lp_head_ct', description: 'Focused neurologic exam, lumbar puncture, electrodiagnostics (EMG/NCS), or head CT' },
-    { key: 'gi_endoscopy_contrast_ct', description: 'Contrast esophagography / thoracoabdominal CT, hepatopancreatic labs, or hernia/reflux evaluation' },
-    { key: 'targeted_serology_cbc_outpatient', description: 'Targeted CBC/ferritin, viral/HIV/autoimmune serology, or symptomatic outpatient management' }
+    { key: 'ecg_troponin_cath', description: 'ECG/troponin/cath' },
+    { key: 'ctpa_chest_imaging', description: 'CXR/CTPA/chest US' },
+    { key: 'airway_laryngoscopy_abg', description: 'Airway/SpO2/laryngoscopy' },
+    { key: 'neuro_emg_lp_head_ct', description: 'Neuro/LP/EMG/head CT' },
+    { key: 'gi_endoscopy_contrast_ct', description: 'GI endoscopy/contrast CT' },
+    { key: 'targeted_serology_cbc_outpatient', description: 'CBC/serology/outpatient' }
   ];
   const workupRes = await runSingleDirectChoice(
-    compactState,
-    'Which immediate diagnostic workup pathway has the highest clinical yield for confirming the leading diagnosis?',
-    workupOptions
+    evalStateText,
+    'Workup pathway?',
+    workupOptions,
+    evalOpts
   );
 
   // 5. acuity_severity_score (score 0..3)
   const acuityScoreRes = await runSingleDirectScore(
-    compactState,
-    'Rate the acute physiological severity and risk of rapid clinical decompensation.',
-    [
-      'Benign, self-limited ambulatory presentation with zero cardiopulmonary or neurologic threat',
-      'Mild-to-moderate subacute presentation requiring outpatient or urgent clinic evaluation',
-      'High-acuity presentation with significant organ-system stress requiring emergency department workup',
-      'Critical life- or airway-threatening emergency requiring immediate resuscitation or ICU-level monitoring'
-    ]
+    evalStateText,
+    'Acute severity (0-3)?',
+    ['Benign ambulatory', 'Mild-mod subacute', 'High-acuity ED', 'Critical emergency'],
+    evalOpts
   );
 
   // 6. evidence_specificity_score (score 0..3)
   const specificityScoreRes = await runSingleDirectScore(
-    compactState,
-    'Rate the diagnostic specificity (Phrank Information Content and pathognomonic clarity) of the observed clinical findings.',
-    [
-      'Broad, non-specific constitutional symptoms with high differential ambiguity across multiple organ systems',
-      'Moderately localizing symptom cluster narrowing the differential to 2–3 competing conditions',
-      'High-specificity clinical syndrome with clear anatomical localization and risk-factor alignment',
-      'Pathognomonic clinical triad or signature evidence profile unmistakably locking the primary diagnosis'
-    ]
+    evalStateText,
+    'Evidence specificity (0-3)?',
+    ['Non-specific', 'Moderately localizing', 'High-specificity', 'Pathognomonic'],
+    evalOpts
   );
 
   // 7-10. 4x noul safety & clinical gates
@@ -1654,39 +1719,31 @@ async function evaluateClinicalState({ requestId = null, state, candidates, orga
   ];
 
   const redFlagRes = await runSingleDirectChoice(
-    compactState,
-    'Are life-threatening red-flag emergency warning signs or ESI Level 1/2 acuity present in this patient?',
-    noulOptions(
-      'Yes · critical red-flag signs or emergent high-risk pathology are present',
-      'No · stable presentation without immediate life-threatening red flags'
-    )
+    evalStateText,
+    'Red-flag / ESI 1-2 emergency?',
+    noulOptions('Yes', 'No'),
+    evalOpts
   );
 
   const cardiopulmonaryRes = await runSingleDirectChoice(
-    compactState,
-    'Does the presentation involve acute cardiopulmonary compromise (chest pain at rest, dyspnea, stridor, wheezing, syncope, hemoptysis, or palpitations)?',
-    noulOptions(
-      'Yes · active cardiac or respiratory compromise is documented in the patient state',
-      'No · cardiopulmonary function is uninvolved or stable'
-    )
+    evalStateText,
+    'Acute cardiopulmonary compromise?',
+    noulOptions('Yes', 'No'),
+    evalOpts
   );
 
   const infectiousRes = await runSingleDirectChoice(
-    compactState,
-    'Is the primary condition caused by an acute infectious or transmissible pathogen (viral, bacterial, mycobacterial, or parasitic)?',
-    noulOptions(
-      'Yes · primary etiology is infectious',
-      'No · primary etiology is non-infectious'
-    )
+    evalStateText,
+    'Acute infectious etiology?',
+    noulOptions('Yes', 'No'),
+    evalOpts
   );
 
   const pathognomonicRes = await runSingleDirectChoice(
-    compactState,
-    'Do presenting symptoms and antecedents verify at least two signature findings of the top candidate diagnosis?',
-    noulOptions(
-      'Yes · at least two high-IC signature findings of the leading pathology are confirmed',
-      'No · fewer than two signature findings match the top candidate'
-    )
+    evalStateText,
+    '>=2 signature findings confirmed?',
+    noulOptions('Yes', 'No'),
+    evalOpts
   );
 
   const redFlagNoul = { type: 'noul', noul: Number((redFlagRes.probabilities.yes ?? 0.5).toFixed(3)) };

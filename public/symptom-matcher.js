@@ -1897,6 +1897,100 @@ const RASH_FOLLOWUP_CHILDREN = new Set(['E_130', 'E_131', 'E_132', 'E_133', 'E_1
 const PAIN_FOLLOWUP_CHILDREN = new Set(['E_54', 'E_55', 'E_56', 'E_57', 'E_58', 'E_59']);
 const EDEMA_FOLLOWUP_CHILDREN = new Set(['E_152']);
 
+// Pathognomonic groin/inguinal/scrotal/Valsalva anchors required before Inguinal hernia can rank high
+const INGUINAL_HERNIA_ANCHOR_TOKENS = [
+  'E_55_@_V_87',  // iliac fossa(R)
+  'E_55_@_V_88',  // iliac fossa(L)
+  'E_55_@_V_99',  // hip(R) / groin
+  'E_55_@_V_100', // hip(L) / groin
+  'E_55_@_V_168', // testicle(R)
+  'E_55_@_V_169', // testicle(L)
+  'E_133_@_V_87', // cutaneous bulge/lesion iliac fossa(R)
+  'E_133_@_V_88', // cutaneous bulge/lesion iliac fossa(L)
+  'E_135_@_V_12', // raised/swollen inguinal lesion
+  'E_129',        // cutaneous lesion / bulge
+  'E_221',        // pain worse with Valsalva / cough / lifting
+  'E_150'         // obstipation (inability to pass flatus/stool)
+];
+
+/**
+ * Calibrate diagnostic certainty (0..1) so sparse, nonspecific, high-entropy, or
+ * anchor-missing presentations never report false 99% certainty (e.g., from raw LLM
+ * 1-token option logit softmax) while preserving high certainty on rich, specific cases.
+ */
+export function calibrateDiagnosticCertainty({
+  winner = null,
+  rawConfidence = null,
+  telemetry = null
+} = {}) {
+  const distinctBases =
+    telemetry?.evidenceSummary?.distinctBaseEvidences ??
+    telemetry?.normalizedFeatures?.baseCodes?.length ??
+    0;
+  const matchedSigCount = winner?.matchedSignature?.length ?? 0;
+  const missingAnchor = Boolean(winner?.missingPathognomonicAnchor);
+  const entropy = Number(telemetry?.activeInquiry?.differentialEntropyBits ?? 2.0);
+  const pQmr = Math.max(0, Math.min(1, Number(winner?.bayesianPosterior ?? 0.25)));
+  const pFused = Math.max(0, Math.min(1, Number(winner?.probability ?? pQmr)));
+
+  let blendedBase;
+  if (rawConfidence !== null && rawConfidence !== undefined && Number.isFinite(Number(rawConfidence))) {
+    const clampedRaw = Math.max(0, Math.min(1, Number(rawConfidence)));
+    blendedBase = 0.45 * clampedRaw + 0.35 * pFused + 0.20 * pQmr;
+  } else {
+    blendedBase = 0.65 * pFused + 0.35 * pQmr;
+  }
+
+  let sparseCap = 0.98;
+  if (distinctBases <= 0) sparseCap = 0.25;
+  else if (distinctBases === 1) sparseCap = 0.38;
+  else if (distinctBases === 2) sparseCap = 0.48;
+  else if (distinctBases === 3) sparseCap = 0.56;
+  else if (distinctBases === 4) sparseCap = matchedSigCount <= 1 ? 0.58 : 0.72;
+  else if (distinctBases === 5) sparseCap = matchedSigCount <= 1 ? 0.68 : 0.84;
+
+  const sigCap = matchedSigCount === 0 ? 0.52 : matchedSigCount === 1 ? 0.62 : 0.98;
+  const anchorCap = missingAnchor ? 0.45 : 0.98;
+  const entropyFactor = Math.max(0.45, Math.min(1.0, 1.0 - 0.28 * Math.max(0, entropy - 1.0)));
+
+  const calibrated = Math.min(blendedBase * entropyFactor, sparseCap, sigCap, anchorCap);
+  return Number(Math.max(0.12, Math.min(0.98, calibrated)).toFixed(3));
+}
+
+export function resolveClinicalRoutingGate({
+  winner = null,
+  cdrs = null,
+  esiLevel = 3,
+  primaryConfidence = 0.5,
+  telemetry = null,
+  redFlagNoul = 0
+} = {}) {
+  const distinctBases =
+    telemetry?.evidenceSummary?.distinctBaseEvidences ??
+    telemetry?.normalizedFeatures?.baseCodes?.length ??
+    0;
+  const entropy = Number(telemetry?.activeInquiry?.differentialEntropyBits ?? 0);
+  const missingAnchor = Boolean(winner?.missingPathognomonicAnchor);
+
+  if (
+    esiLevel <= 2 ||
+    (winner?.ddxSeverity ?? 4) <= 2 ||
+    cdrs?.hasCriticalRedFlag ||
+    (Number(redFlagNoul || 0) >= 0.7 && esiLevel <= 3 && distinctBases >= 4 && !missingAnchor)
+  ) {
+    return 'RED_FLAG_EMERGENCY_ESCALATION';
+  }
+  if (
+    primaryConfidence < 0.65 ||
+    entropy > 1.85 ||
+    distinctBases <= 3 ||
+    missingAnchor
+  ) {
+    return 'ACTIVE_INQUIRY_REQUIRED';
+  }
+  return 'AUTO_VERIFIED_DIFFERENTIAL';
+}
+
 /**
  * Evaluate Validated Clinical Decision Rules (CDRs) & Emergency Severity Index (ESI v4) in deterministic code:
  * - Modified HEART Pathway (Six et al., 2008)
@@ -2123,7 +2217,8 @@ export function scoreAllPathologies(normalized, options = {}) {
     // 4. QMR-DT Full Score (Adds Impossible-Evidence Leakage Penalty + Explicit Pertinent Negative LR- + Absent-Core Penalty)
     let logQmr = logNb;
 
-    // Realistic epidemiological prior guard on sparse inputs without endemic travel / core syndrome
+    // Realistic epidemiological & pathognomonic specificity guards on sparse inputs
+    let missingPathognomonicAnchor = false;
     if (seenBases.size <= 6 && !seenBases.has('E_204')) {
       if (cond.id === 'chagas') logQmr -= 3.2;
       if (cond.id === 'ebola') logQmr -= 2.4;
@@ -2136,6 +2231,17 @@ export function scoreAllPathologies(normalized, options = {}) {
       !seenBases.has('E_148')
     ) {
       logQmr -= 2.2;
+    }
+    if (cond.id === 'inguinal_hernia') {
+      const hasInguinalAnchor = INGUINAL_HERNIA_ANCHOR_TOKENS.some((tok) => seenTokens.has(tok));
+      if (!hasInguinalAnchor) {
+        missingPathognomonicAnchor = true;
+        logQmr -= 9.5;
+      }
+    }
+    if (seenBases.size <= 5 && seenBases.has('E_30')) {
+      if (cond.id === 'gerd') logQmr += 1.8;
+      if (cond.id === 'pancreatic_neoplasm') logQmr += 1.6;
     }
     let impossibleCount = 0;
     for (const b of seenBases) {
@@ -2204,6 +2310,7 @@ export function scoreAllPathologies(normalized, options = {}) {
       logQmr: Number(logQmr.toFixed(4)),
       matchedBaseCount: interCount,
       impossibleCount,
+      missingPathognomonicAnchor,
       matchedSignature: matchedSignature.slice(0, 5),
       missingSignature: missingSignature.slice(0, 4),
       deniedSignature: deniedSignature.slice(0, 4)

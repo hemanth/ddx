@@ -9,7 +9,9 @@ import {
   OUT_OF_CATALOG_ID,
   analyzePatientEncounter,
   computeClinicalEsiLevel,
-  resolveClinicalOrderSet
+  resolveClinicalOrderSet,
+  calibrateDiagnosticCertainty,
+  resolveClinicalRoutingGate
 } from './symptom-matcher.js';
 
 export {
@@ -23,7 +25,9 @@ export {
   OUT_OF_CATALOG_ID,
   analyzePatientEncounter,
   computeClinicalEsiLevel,
-  resolveClinicalOrderSet
+  resolveClinicalOrderSet,
+  calibrateDiagnosticCertainty,
+  resolveClinicalRoutingGate
 };
 
 export function buildBrowserSystemOneInspector(telemetry, metadata = {}) {
@@ -193,7 +197,11 @@ export function classifyInBrowserQmr(patientInput, metadata = {}) {
   ]);
   const isInf = infectiousIds.has(top.id);
   const hasCp = top.organSystem === 'cardiovascular' || top.organSystem === 'respiratory_pulmonary' || cdrs.hasCriticalRedFlag;
-  const primaryConf = Number(Math.min(0.99, Math.max(0.55, diagProbs[top.id] * 1.18)).toFixed(3));
+  const primaryConf = calibrateDiagnosticCertainty({
+    winner: { ...top, probability: top.bayesianPosterior },
+    rawConfidence: null,
+    telemetry
+  });
 
   const rawAnswers = {
     primary_diagnosis: { type: 'choice', choice: top.id, confidence: primaryConf, probabilities: diagProbs },
@@ -219,17 +227,14 @@ export function classifyInBrowserQmr(patientInput, metadata = {}) {
   const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
   const inspector = buildBrowserSystemOneInspector(telemetry, metadata);
 
-  let routingGate = 'AUTO_VERIFIED_DIFFERENTIAL';
-  if (
-    esiLevel <= 2 ||
-    winner.ddxSeverity <= 2 ||
-    cdrs?.hasCriticalRedFlag ||
-    (rawAnswers.red_flag_emergency_present.noul >= 0.7 && esiLevel <= 3)
-  ) {
-    routingGate = 'RED_FLAG_EMERGENCY_ESCALATION';
-  } else if (primaryConf < 0.65 || telemetry.activeInquiry.differentialEntropyBits > 1.85) {
-    routingGate = 'ACTIVE_INQUIRY_REQUIRED';
-  }
+  const routingGate = resolveClinicalRoutingGate({
+    winner,
+    cdrs,
+    esiLevel,
+    primaryConfidence: primaryConf,
+    telemetry,
+    redFlagNoul: rawAnswers.red_flag_emergency_present.noul
+  });
 
   return {
     engine: {
@@ -294,7 +299,7 @@ function nextRequestId(prefix = 'req') {
 }
 
 function defaultWorkerUrl() {
-  return new URL('./openjev-worker.js?v=6', import.meta.url).href;
+  return new URL('./openjev-worker.js?v=7', import.meta.url).href;
 }
 
 function isFatalErrorPayload(data) {
@@ -633,7 +638,11 @@ export function mergeOpenJevEvaluation(classification, evalRes) {
   const winner = rankedCandidates[0] || classification.winner;
   const runnerUp = rankedCandidates[1] || winner;
   const cdrs = classification.telemetry?.clinicalDecisionRules;
-  const primaryConfidence = Number((primDiag?.confidence ?? classification.routing?.primaryConfidence ?? 0.85).toFixed(3));
+  const primaryConfidence = calibrateDiagnosticCertainty({
+    winner,
+    rawConfidence: primDiag?.confidence ?? classification.routing?.primaryConfidence ?? null,
+    telemetry: classification.telemetry
+  });
   const esiMap = {
     1: 'esi_1_resuscitation',
     2: 'esi_2_emergent',
@@ -674,17 +683,14 @@ export function mergeOpenJevEvaluation(classification, evalRes) {
       : { type: 'choice', choice: orderSet.systemOnePathway, confidence: 0.84 }
   };
 
-  let routingGate = 'AUTO_VERIFIED_DIFFERENTIAL';
-  if (
-    esiLevel <= 2 ||
-    winner?.ddxSeverity <= 2 ||
-    cdrs?.hasCriticalRedFlag ||
-    ((nextNouls.red_flag_emergency_present?.noul ?? 0) >= 0.7 && esiLevel <= 3)
-  ) {
-    routingGate = 'RED_FLAG_EMERGENCY_ESCALATION';
-  } else if (primaryConfidence < 0.65 || (classification.telemetry?.activeInquiry?.differentialEntropyBits ?? 0) > 1.85) {
-    routingGate = 'ACTIVE_INQUIRY_REQUIRED';
-  }
+  const routingGate = resolveClinicalRoutingGate({
+    winner,
+    cdrs,
+    esiLevel,
+    primaryConfidence,
+    telemetry: classification.telemetry,
+    redFlagNoul: nextNouls.red_flag_emergency_present?.noul ?? 0
+  });
 
   return {
     ...classification,
