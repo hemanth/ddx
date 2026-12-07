@@ -63,7 +63,9 @@ let openjevReleasedForActiveTab = false;
 let suppressNarrativeFocusAutoLoad = false;
 let encounterRunSeq = 0;
 let lastExtractedSignature = null;
+let lastExtractedNarrative = null;
 let lastExtractedFindings = null;
+let activePresetVignette = null;
 let encounterIsInitialBootPreset = false;
 let userInteractedWithEngineMode = false;
 
@@ -791,6 +793,47 @@ function pruneHpiOnlyFindings() {
   }
 }
 
+function prunePresetFindings() {
+  activeEvidences = activeEvidences.filter((tok) => {
+    const base = tok.split('_@_')[0];
+    if (manualOverrides.get(base) === 'present') return true;
+    return tokenSources.get(tok) !== 'preset';
+  });
+  for (const [tok, src] of [...tokenSources.entries()]) {
+    const base = tok.split('_@_')[0];
+    if (src === 'preset' && manualOverrides.get(base) !== 'present') {
+      tokenSources.delete(tok);
+    }
+  }
+  absentEvidences = absentEvidences.filter((base) => {
+    if (manualOverrides.get(base) === 'absent') return true;
+    return evidenceSources.get(base) !== 'preset';
+  });
+  for (const [base, src] of [...evidenceSources.entries()]) {
+    if (src === 'preset' && !manualOverrides.has(base)) {
+      if (!activeEvidences.some((e) => e.split('_@_')[0] === base) && !absentEvidences.includes(base)) {
+        evidenceSources.delete(base);
+      }
+    }
+  }
+}
+
+function detachActivePresetIfNarrativeChanged(cleanNarrative) {
+  if (activePresetVignette === null) return false;
+  if (cleanNarrative === activePresetVignette) return false;
+  activePresetVignette = null;
+  encounterIsInitialBootPreset = false;
+  activeCaseId = 'custom-bedside-encounter';
+  prunePresetFindings();
+  lastExtractedSignature = null;
+  lastExtractedNarrative = null;
+  lastExtractedFindings = null;
+  if (activeCaseBadge) activeCaseBadge.textContent = 'CASE: CUSTOM PATIENT CHART';
+  presetPillsEl?.querySelectorAll('.sample-pill').forEach((btn) => btn.classList.remove('active'));
+  renderRosTabsAndChart();
+  return true;
+}
+
 function syncExtractedFindingsToChart(extracted) {
   pruneHpiOnlyFindings();
   if (!extracted) {
@@ -1133,7 +1176,9 @@ function resetBlankPatient() {
   tokenSources.clear();
   manualOverrides.clear();
   checkedOrderState.clear();
+  activePresetVignette = null;
   lastExtractedSignature = null;
+  lastExtractedNarrative = null;
   lastExtractedFindings = null;
   openjevQueuedTask = null;
   if (narrativeDebounceTimer) {
@@ -1181,6 +1226,8 @@ narrativeInput?.addEventListener('focus', () => {
 
 // Live debounced HPI narrative typing -> real-time clinical update
 narrativeInput?.addEventListener('input', () => {
+  const cleanNarr = (narrativeInput?.value || '').trim();
+  detachActivePresetIfNarrativeChanged(cleanNarr);
   maybeTriggerIntentOpenJevLoad();
   if (chartOpenJevTimer) {
     clearTimeout(chartOpenJevTimer);
@@ -1273,7 +1320,9 @@ function loadPresetCase(preset, { skipOpenJev = false, isInitialBoot = false } =
   if (ageInput) ageInput.value = String(preset.age);
   if (sexSelect) sexSelect.value = preset.sex;
   if (narrativeInput) narrativeInput.value = preset.vignette;
-  lastExtractedSignature = `${String(preset.vignette || '').trim()}::${preset.age}::${preset.sex}`;
+  activePresetVignette = String(preset.vignette || '').trim();
+  lastExtractedSignature = `${activePresetVignette}::${preset.age}::${preset.sex}`;
+  lastExtractedNarrative = activePresetVignette;
   lastExtractedFindings = null;
   if (activeCaseBadge) activeCaseBadge.textContent = `CASE: ${preset.groundTruthName.toUpperCase()} (${preset.icd10})`;
 
@@ -1489,6 +1538,7 @@ async function drainOpenJevQueue() {
         }
 
         lastExtractedSignature = `${task.narrative}::${task.age}::${task.sex}`;
+        lastExtractedNarrative = task.narrative;
         lastExtractedFindings = extracted;
         syncExtractedFindingsToChart(extracted);
       }
@@ -1592,9 +1642,12 @@ async function runCurrentEncounter({ animate = false, forceExtract = false, skip
   const cleanNarrative = narrative.trim();
   const sig = `${cleanNarrative}::${age}::${sex}`;
 
-  if (!cleanNarrative) {
+  detachActivePresetIfNarrativeChanged(cleanNarrative);
+
+  if (!cleanNarrative || (lastExtractedNarrative !== null && cleanNarrative !== lastExtractedNarrative)) {
     pruneHpiOnlyFindings();
     lastExtractedSignature = null;
+    lastExtractedNarrative = null;
     lastExtractedFindings = null;
     renderRosTabsAndChart();
   }
@@ -1638,6 +1691,7 @@ async function runCurrentEncounter({ animate = false, forceExtract = false, skip
         if (data.extractedFindings) {
           lastExtractedFindings = data.extractedFindings;
           lastExtractedSignature = sig;
+          lastExtractedNarrative = cleanNarrative;
           syncExtractedFindingsToChart(data.extractedFindings);
         }
         currentClassification = data;

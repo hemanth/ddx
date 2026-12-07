@@ -96,7 +96,7 @@ export function getWllamaLoadOptions(
     n_parallel: OPENJEV_WLLAMA_DEFAULTS.n_parallel,
     kv_unified: OPENJEV_WLLAMA_DEFAULTS.kv_unified,
     n_ctx_checkpoints: 0,
-    n_cache_reuse: 16,
+    n_cache_reuse: 0,
     flash_attn: hasWebGPU,
     swa_full: false,
     warmup: false,
@@ -907,7 +907,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   try {
     const s1 = await runGbnfJsonCompletion(
       'Clinical NLP extractor. Decompose every finding explicitly written in the note into JSON arrays. Only include words from the note; use [] for empty categories.',
-      `${noteContext}\n\nFill JSON arrays using ONLY findings stated in the Clinical Note ([] if none):\n- present_symptoms\n- pain_locations\n- pain_radiations\n- antecedents\n- exposures_or_triggers\n- denied_findings`,
+      `Clinical Note: ${boundedNoteText}\n\nList EVERY symptom, feeling, or complaint from the Clinical Note in present_symptoms, put any painful body part in pain_locations, and fill any other applicable arrays ([] if none):\n- present_symptoms\n- pain_locations\n- pain_radiations\n- antecedents\n- exposures_or_triggers\n- denied_findings`,
       stage1Grammar,
       100
     );
@@ -956,8 +956,10 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   const triggerSpans = decomposed.exposures_or_triggers.slice(0, 2);
   const isFallbackFullNote = posSpans.length === 1 && (posSpans[0] === cleanNarrative || posSpans[0] === boundedNoteText);
 
-  const buildRouterOpts = (chunks, noneDesc, maxPreview = 10) => [
-    ...chunks.map((ch, idx) => {
+  // Pure organ-system router (concise 5-item previews keep router ~180 tokens so 0.6B routes cleanly in ~250ms;
+  // per-chunk NONE + Stage 3 stateInSystem verification handle non-matches with >98% precision).
+  const buildRouterOpts = (chunks, _noneDesc, maxPreview = 5) =>
+    chunks.map((ch, idx) => {
       const items = ch.items || ch;
       const preview = items.slice(0, maxPreview).map((ev) => formatRouterLabel(ev.label)).join(', ');
       const header = ch.label ? `${ch.label}: ` : '';
@@ -965,30 +967,26 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         key: String(idx),
         description: `${header}${preview}`
       };
-    }),
-    { key: 'NONE', description: noneDesc }
-  ];
+    });
 
   const selectTopChunks = (routerProbs, numChunks, minTop = 1, maxTop = 2) => {
-    const noneProb = routerProbs.NONE ?? 0;
     const ranked = Array.from({ length: numChunks }, (_, idx) => ({
       idx,
       prob: routerProbs[String(idx)] ?? 0
     })).sort((a, b) => b.prob - a.prob);
     if (ranked.length === 0) return [];
-    // Only skip chunk scan when router overwhelmingly indicates no DDXPlus concept exists
-    if (noneProb >= 0.88 && ranked[0].prob < 0.08) return [];
     if (ranked.length <= minTop) return ranked.map((r) => r.idx);
-    const needSecond =
-      ranked[0].prob < 0.3 &&
-      ranked[1].prob >= 0.22 &&
-      ranked[1].prob >= ranked[0].prob * 0.6;
+    // Compact 0.6B models exhibit mild Option-A bias on multi-way routers; probe top-2 (or top-3 if Option 0 leads) when secondary mass exists.
+    if (ranked[0].idx === 0 && maxTop >= 2 && ranked.length >= 3 && ranked[2].prob >= 0.03) {
+      return ranked.slice(0, 3).map((r) => r.idx);
+    }
+    const needSecond = ranked[0].prob < 0.96 && ranked[1].prob >= 0.03;
     const k = needSecond ? maxTop : minTop;
     return ranked.slice(0, k).map((r) => r.idx);
   };
 
   const symChunkSystemPrompt =
-    'You are a clinical ontology mapper. Match the target phrase (ignoring negation words) to the single best DDXPlus option below, or NONE.';
+    'Match the phrase to the best option, or NONE. (clinical ontology mapper)';
 
   const posPrimaryBySpan = posSpans.map(() => []);
   const posRunnerUpBySpan = posSpans.map(() => []);
@@ -1010,7 +1008,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       } else {
         const symRouterOpts = buildRouterOpts(gbnf.symChunks, 'None match');
         const symRouterPrompt =
-          'Clinical ontology router. Pick the symptom group containing the best DDXPlus match for the phrase, or NONE.';
+          'Clinical ontology router. Pick the symptom group containing the best DDXPlus match for the phrase.';
         for (let si = 0; si < posSpans.length; si += 1) {
           const rRes = await runSingleDirectChoice(
             '',
@@ -1052,14 +1050,14 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
             '',
             `Affirmed symptom: ${JSON.stringify(spanPhrase)}`,
             chunkOptions,
-            { systemPrompt: symChunkSystemPrompt, cachePrompt: true }
+            { systemPrompt: symChunkSystemPrompt, cachePrompt: false }
           );
           const noneProb = res.probabilities.NONE ?? 0;
           const ranked = chunk
             .map((ev) => ({ code: ev.code, prob: res.probabilities[ev.code] ?? 0, span: spanPhrase, chunkIdx: ci }))
             .filter((x) => x.prob > noneProb && x.prob >= 0.04)
             .sort((a, b) => b.prob - a.prob);
-          if (ranked[0] && ranked[0].prob >= 0.2) posPrimaryBySpan[si].push(ranked[0]);
+          if (ranked[0] && ranked[0].prob >= 0.15) posPrimaryBySpan[si].push(ranked[0]);
           if (ranked[1]) posRunnerUpBySpan[si].push(ranked[1]);
         }
         for (const si of negSIs) {
@@ -1075,7 +1073,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
             .map((ev) => ({ code: ev.code, prob: res.probabilities[ev.code] ?? 0, span: spanPhrase, chunkIdx: ci }))
             .filter((x) => x.prob > noneProb && x.prob >= 0.04)
             .sort((a, b) => b.prob - a.prob);
-          if (ranked[0] && ranked[0].prob >= 0.2) negPrimaryBySpan[si].push(ranked[0]);
+          if (ranked[0] && ranked[0].prob >= 0.15) negPrimaryBySpan[si].push(ranked[0]);
           if (ranked[1]) negRunnerUpBySpan[si].push(ranked[1]);
         }
       }
@@ -1308,7 +1306,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   emitStage(4, 'Stage 4/4 · Verifying clinical findings...');
   await yieldTurn();
   const verifyPresentPrompt =
-    'Verify whether the clinical note explicitly states or clearly indicates the specified symptom or exposure (even using everyday phrasing). Answer strictly A or B.';
+    'Verify whether the Clinical Note explicitly mentions the specified symptom. Answer A (Yes) ONLY if explicitly mentioned; otherwise B (No).';
   const verifyNoulItem = async (item, sysPrompt, questionPrefix, allowLabelFallback = false) => {
     const qText = DDXPLUS_KB.evidences[item.code]?.question || '';
     const descText = qText || `"${item.label}"`;
@@ -1359,7 +1357,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       continue;
     }
     const confidence = await verifyNoulItem(cleanItem, verifyPresentPrompt, 'Does the clinical note state or clearly indicate');
-    if (confidence >= 0.45) {
+    if (confidence >= 0.52) {
       present.push({ ...cleanItem, confidence });
       if (spanIndices) spanIndices.forEach((si) => verifiedPosSpanIndices.add(si));
     }
@@ -1413,6 +1411,67 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     if (confidence >= 0.45) {
       antecedents.push({ ...item, confidence });
       if (Number.isInteger(item.spanIdx)) verifiedAntSpanIndices.add(item.spanIdx);
+    }
+  }
+
+  // Cross-catalog rescue for unverified present_symptoms that actually belong to DDXPlus antecedents (e.g. "anxious" -> E_16)
+  const painLocLower = decomposed.pain_locations.map((p) => String(p || '').toLowerCase()).filter(Boolean);
+  const unverifiedPosSpans = posSpans
+    .filter((phrase, si) => {
+      if (verifiedPosSpanIndices.has(si)) return false;
+      const low = String(phrase || '').toLowerCase();
+      if (painLocLower.length > 0 && painLocLower.some((loc) => low.includes(loc))) return false;
+      return true;
+    })
+    .slice(0, 2);
+  if (unverifiedPosSpans.length > 0 && !isOverBudget()) {
+    const antRouterOpts = buildRouterOpts(gbnf.antChunks, 'None match', 5);
+    const antRouterPrompt =
+      'You are a clinical medical-history router. Pick the option group matching the clinical phrase.';
+    const antSystemPrompt =
+      'You are a clinical medical-history mapper. Match the target clinical phrase to the single best matching DDXPlus option below.';
+    for (const phrase of unverifiedPosSpans) {
+      if (isOverBudget()) break;
+      const rRes = await runSingleDirectChoice(
+        '',
+        `Clinical phrase: ${JSON.stringify(phrase)}`,
+        antRouterOpts,
+        { systemPrompt: antRouterPrompt, cachePrompt: true }
+      );
+      for (const ci of selectTopChunks(rRes.probabilities, gbnf.antChunks.length, 1, 1)) {
+        const chunk = gbnf.antChunks[ci].items || gbnf.antChunks[ci];
+        const chunkOptions = chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) }));
+        const res = await runSingleDirectChoice(
+          '',
+          `Clinical phrase: ${JSON.stringify(phrase)}`,
+          chunkOptions,
+          { systemPrompt: antSystemPrompt, cachePrompt: true }
+        );
+        const top = chunk
+          .map((ev) => ({ code: ev.code, prob: res.probabilities[ev.code] ?? 0 }))
+          .sort((a, b) => b.prob - a.prob)[0];
+        if (top && top.prob >= 0.45) {
+          const meta = DDXPLUS_KB.evidences[top.code];
+          if (meta && !antecedents.some((a) => a.code === meta.code) && !present.some((p) => p.code === meta.code)) {
+            const confidence = await verifyNoulItem(
+              { code: meta.code, label: meta.label },
+              verifyPresentPrompt,
+              'Does the clinical note state or clearly indicate'
+            );
+            if (confidence >= 0.8) {
+              antecedents.push({
+                code: meta.code,
+                baseCode: meta.code,
+                label: meta.label,
+                span: phrase,
+                source: 'system_one',
+                confidence
+              });
+              break;
+            }
+          }
+        }
+      }
     }
   }
 

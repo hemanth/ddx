@@ -2131,3 +2131,14 @@ test('ACS cardiac-ischemia anchor guard: back pain + anxious + bloating never ra
   assert.equal(realAcs.routing.gate, 'RED_FLAG_EMERGENCY_ESCALATION');
   assert.ok(realAcs.routing.primaryConfidence >= 0.85);
 });
+
+test('Preset-to-custom HPI detach: public/app.js prunes preset-seeded ROS codes when user edits narrative without clicking New Blank Patient', () => {
+  const appSource = fs.readFileSync(path.join(REPO_ROOT, 'public', 'app.js'), 'utf8');
+  assert.match(appSource, /let\s+activePresetVignette\s*=\s*null;/);
+  assert.match(appSource, /function\s+prunePresetFindings\s*\(\)/);
+  assert.match(appSource, /function\s+detachActivePresetIfNarrativeChanged\s*\(cleanNarrative\)/);
+  assert.match(appSource, /tokenSources\.get\(tok\)\s*!==\s*'preset'/);
+  assert.match(appSource, /narrativeInput\?\.addEventListener\('input'[\s\S]{0,220}detachActivePresetIfNarrativeChanged/);
+  assert.match(appSource, /async function runCurrentEncounter[\s\S]{0,1200}detachActivePresetIfNarrativeChanged\(cleanNarrative\)/);
+  assert.match(appSource, /lastExtractedNarrative\s*!==\s*null\s*&&\s*cleanNarrative\s*!==\s*lastExtractedNarrative[\s\S]{0,120}pruneHpiOnlyFindings\(\)/);
+});
