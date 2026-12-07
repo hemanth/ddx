@@ -1913,6 +1913,47 @@ const INGUINAL_HERNIA_ANCHOR_TOKENS = [
   'E_150'         // obstipation (inability to pass flatus/stool)
 ];
 
+// Cardiac-ischemia anchors required before ACS (NSTEMI/STEMI, Unstable/Stable Angina) can rank high on sparse inputs
+const ACS_CONDITION_IDS = new Set(['possible_nstemi_stemi', 'unstable_angina', 'stable_angina']);
+const ACS_CARDIAC_ANCHOR_TOKENS = [
+  // Anterior / lateral / precordial / epigastric chest pain (excludes isolated back / thoracic spine / posterior chest wall)
+  'E_55_@_V_101', // upper chest
+  'E_55_@_V_29',  // lower chest
+  'E_55_@_V_55',  // side of the chest(R)
+  'E_55_@_V_56',  // side of the chest(L)
+  'E_55_@_V_159', // breast(R)
+  'E_55_@_V_160', // breast(L)
+  'E_55_@_V_197', // epigastric (inferior MI presentation)
+  // Classic ischemic radiation (arm, shoulder, jaw, neck)
+  'E_57_@_V_30',  // biceps(R)
+  'E_57_@_V_31',  // biceps(L)
+  'E_57_@_V_163', // under the jaw
+  'E_57_@_V_194', // shoulder(R)
+  'E_57_@_V_195', // shoulder(L)
+  'E_57_@_V_33',  // thyroid cartilage / neck
+  // Classic ischemic pain qualities (heavy / crushing / squeezing)
+  'E_54_@_V_183', // heavy
+  'E_54_@_V_154', // heart-breaking / crushing
+  'E_54_@_V_198', // tugging / squeezing
+  // Core ischemic symptoms & autonomic / cardiopulmonary features
+  'E_14',  // chest pain at rest
+  'E_13',  // crescendo exertional intolerance (<2 wks)
+  'E_218', // exertional symptoms relieved by rest
+  'E_50',  // profuse diaphoresis / sweating
+  'E_66',  // dyspnea / shortness of breath
+  'E_64',  // dyspnea on minimal exertion
+  'E_159', // syncope
+  // Major cardiovascular risk factors / CAD history
+  'E_104', // hypertension
+  'E_69',  // diabetes mellitus
+  'E_71',  // hypercholesterolemia
+  'E_105', // prior heart attack / angina
+  'E_108', // poor circulation / PAD
+  'E_225', // premature family history of CVD
+  'E_79',  // active smoker
+  'E_191'  // former smoker
+];
+
 /**
  * Calibrate diagnostic certainty (0..1) so sparse, nonspecific, high-entropy, or
  * anchor-missing presentations never report false 99% certainty (e.g., from raw LLM
@@ -2237,6 +2278,13 @@ export function scoreAllPathologies(normalized, options = {}) {
       if (!hasInguinalAnchor) {
         missingPathognomonicAnchor = true;
         logQmr -= 9.5;
+      }
+    }
+    if (ACS_CONDITION_IDS.has(cond.id)) {
+      const hasAcsAnchor = ACS_CARDIAC_ANCHOR_TOKENS.some((tok) => seenTokens.has(tok));
+      if (!hasAcsAnchor) {
+        missingPathognomonicAnchor = true;
+        logQmr -= 7.5;
       }
     }
     if (seenBases.size <= 5 && seenBases.has('E_30')) {

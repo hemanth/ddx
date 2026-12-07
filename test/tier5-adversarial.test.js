@@ -371,14 +371,14 @@ test('T5-U09 (G-05): POST /api/classify & server.mjs strict HTTP 400 validation 
 test('T5-U10 (G-24, G-25, G-31): Wllama memory-tuned defaults & worker crash/messageerror/WllamaRuntimeError/postMessage recovery', async () => {
   // 1. G-24 safe memory defaults
   assert.ok(OPENJEV_WLLAMA_DEFAULTS.parallelDownloads <= 2, `Expected parallelDownloads <= 2, got ${OPENJEV_WLLAMA_DEFAULTS.parallelDownloads}`);
-  assert.ok(OPENJEV_WLLAMA_DEFAULTS.n_ctx <= 2048, `Expected n_ctx <= 2048, got ${OPENJEV_WLLAMA_DEFAULTS.n_ctx}`);
+  assert.ok(OPENJEV_WLLAMA_DEFAULTS.n_ctx <= 1024, `Expected n_ctx <= 1024, got ${OPENJEV_WLLAMA_DEFAULTS.n_ctx}`);
   assert.ok(OPENJEV_WLLAMA_DEFAULTS.n_batch <= 256, `Expected n_batch <= 256, got ${OPENJEV_WLLAMA_DEFAULTS.n_batch}`);
   assert.ok(OPENJEV_WLLAMA_DEFAULTS.n_ubatch <= 256, `Expected n_ubatch <= 256, got ${OPENJEV_WLLAMA_DEFAULTS.n_ubatch}`);
   assert.equal(OPENJEV_WLLAMA_DEFAULTS.cache_type_k, 'q8_0');
   assert.equal(OPENJEV_WLLAMA_DEFAULTS.cache_type_v, 'q8_0');
 
-  const gpuOpts = getWllamaLoadOptions('minicpm5-2b', { hasWebGPU: true, hardwareConcurrency: 10 });
-  assert.equal(gpuOpts.n_ctx, 2048);
+  const gpuOpts = getWllamaLoadOptions('qwen3-0.6b', { hasWebGPU: true, hardwareConcurrency: 10 });
+  assert.equal(gpuOpts.n_ctx, 1024);
   assert.equal(gpuOpts.n_batch, 256);
   assert.equal(gpuOpts.n_ubatch, 256);
   assert.equal(gpuOpts.cache_type_k, 'q8_0');

@@ -299,7 +299,7 @@ function nextRequestId(prefix = 'req') {
 }
 
 function defaultWorkerUrl() {
-  return new URL('./openjev-worker.js?v=7', import.meta.url).href;
+  return new URL('./openjev-worker.js?v=8', import.meta.url).href;
 }
 
 function isFatalErrorPayload(data) {
@@ -437,7 +437,7 @@ export function resetOpenJevWorker() {
   terminateAndRejectWorker(supersededErr, { isSuperseded: true });
 }
 
-export const DEFAULT_OPENJEV_MODEL_ID = 'minicpm5-2b';
+export const DEFAULT_OPENJEV_MODEL_ID = 'qwen3-0.6b';
 
 export async function loadOpenJevModel(modelId = DEFAULT_OPENJEV_MODEL_ID, onProgress = null, options = {}) {
   if (options?.supersede && pendingLoad && pendingLoad.modelId !== modelId) {

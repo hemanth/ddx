@@ -42,7 +42,7 @@
       <div class="top-actions">
         <button type="button" class="top-pill-btn" id="btn-toggle-engine" aria-expanded="false">
           <span class="status-dot" id="engine-dot"></span>
-          <span id="engine-status-text">Engine: OpenJev MiniCPM5-2B · System One</span>
+          <span id="engine-status-text">Engine: OpenJev Qwen3-0.6B · System One</span>
         </button>
         <button type="button" class="top-pill-btn" id="btn-toggle-eval" aria-expanded="false">
           <span>Clinical Validation · N=60</span>
@@ -66,15 +66,15 @@
               TypeSafe Cloud API (BYOK / .env)
             </button>
             <button type="button" class="engine-mode-pill" id="btn-mode-openjev">
-              OpenJev In-Browser (MiniCPM5-2B Default)
+              OpenJev In-Browser (Qwen3-0.6B Fast Default)
             </button>
           </div>
           <div class="decision-links-wrap">
             <select id="engine-mode-select" class="studio-select" aria-label="Decision Engine Mode">
               <option value="typesafe-cloud">TypeSafe Cloud · jev-latest (88.3% Published Agreement)</option>
-              <option value="openjev:minicpm5-2b">OpenJev Local · MiniCPM5-2B (Default In-Browser · 1.56 GB)</option>
-              <option value="openjev:qwen3.5-4b">OpenJev Local · Qwen3.5-4B (84.5% Jev Agreement · 3.01 GB)</option>
-              <option value="openjev:qwen3-0.6b">OpenJev Local · Qwen3-0.6B (Fast Lite · 639 MB)</option>
+              <option value="openjev:qwen3-0.6b">OpenJev Local · Qwen3-0.6B (Default Fast Low-RAM · 639 MB)</option>
+              <option value="openjev:minicpm5-2b">OpenJev Local · MiniCPM5-2B (Higher Accuracy Desktop · 1.56 GB)</option>
+              <option value="openjev:qwen3.5-4b">OpenJev Local · Qwen3.5-4B (High-RAM Desktop · 3.01 GB)</option>
             </select>
             <a href="https://openjev.com/" target="_blank" rel="noopener" class="openjev-link-badge">openjev.com ↗</a>
           </div>
@@ -102,10 +102,10 @@
 
         <div class="openjev-controls" id="openjev-controls" style="display: none;">
           <span class="mono-label" id="openjev-status-text">
-            Runs in-browser OpenJev System One (MiniCPM5-2B default, 1.56 GB GGUF) via @wllama/wllama semantic HPI extraction + 1-token direct logit readout. Zero patient data leaves the browser.
+            Runs in-browser OpenJev System One (Qwen3-0.6B fast low-RAM default, 639 MB GGUF) via @wllama/wllama semantic HPI extraction + 1-token direct logit readout. Zero patient data leaves the browser.
           </span>
           <button type="button" class="btn-primary-sm" id="btn-load-openjev">
-            <span id="load-openjev-label">Load &amp; Run MiniCPM5-2B In-Browser</span>
+            <span id="load-openjev-label">Load &amp; Run Qwen3-0.6B In-Browser</span>
           </button>
         </div>
       </div>

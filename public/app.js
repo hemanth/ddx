@@ -53,7 +53,7 @@ const tokenSources = new Map(); // exactToken -> 'hpi_system_one' | 'manual' | '
 const manualOverrides = new Map(); // baseCode -> 'present' | 'absent' | 'removed'
 const checkedOrderState = new Map(); // orderText -> boolean
 
-// Single-flight OpenJev In-Browser System One Queue State (Default: minicpm5-2b)
+// Single-flight OpenJev In-Browser System One Queue State (Default: qwen3-0.6b)
 let openjevLoadingModelId = null;
 let openjevLoadPromise = null;
 let openjevQueueRunning = false;
@@ -87,8 +87,8 @@ function getPreferredDefaultOpenJevModelId() {
 
 function getOpenJevModelShortLabel(modelId) {
   if (modelId === 'qwen3.5-4b') return 'Qwen3.5-4B (3.01 GB)';
-  if (modelId === 'qwen3-0.6b') return 'Qwen3-0.6B (639 MB)';
-  return 'MiniCPM5-2B (1.56 GB)';
+  if (modelId === 'minicpm5-2b') return 'MiniCPM5-2B (1.56 GB)';
+  return 'Qwen3-0.6B (639 MB)';
 }
 
 function broadcastOpenJevClaim(modelId) {

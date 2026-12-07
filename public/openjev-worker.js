@@ -24,11 +24,11 @@ function ensureWllamaPatchedAndLoaded() {
   return wllamaInitPromise;
 }
 
-export const DEFAULT_OPENJEV_MODEL_ID = 'minicpm5-2b';
+export const DEFAULT_OPENJEV_MODEL_ID = 'qwen3-0.6b';
 
 export const OPENJEV_WLLAMA_DEFAULTS = Object.freeze({
   parallelDownloads: 2,
-  n_ctx: 2048,
+  n_ctx: 1024,
   n_batch: 256,
   n_ubatch: 256,
   cache_type_k: 'q8_0',
@@ -39,10 +39,20 @@ export const OPENJEV_WLLAMA_DEFAULTS = Object.freeze({
   kv_unified: true
 });
 
-// Ordered with the reliable fast-boot in-browser OpenJev default first (MiniCPM5-2B: 1.56 GB, 63.7% Jev Agreement), keeping all 3 tiers selectable
+// Ordered with the fast, low-RAM default first (Qwen3-0.6B: 639 MB, <1 GB RAM, CPU or WebGPU), keeping MiniCPM5-2B & Qwen3.5-4B selectable
 export const OPENJEV_MODELS = {
+  'qwen3-0.6b': {
+    name: 'Qwen3 0.6B (Default Fast Low-RAM · 639 MB)',
+    shortName: 'Qwen3 0.6B',
+    size: '639 MB',
+    requiresWebGPU: false,
+    typesafeAgreement: 0.407,
+    authoredAccuracy: 0.440,
+    url: 'https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf',
+    labelBase: 32
+  },
   'minicpm5-2b': {
-    name: 'MiniCPM5 2B (Default In-Browser · 63.7% Jev Agreement)',
+    name: 'MiniCPM5 2B (Higher Accuracy Desktop · 63.7% Jev Agreement)',
     shortName: 'MiniCPM5 2B',
     size: '1.56 GB',
     requiresWebGPU: true,
@@ -59,16 +69,6 @@ export const OPENJEV_MODELS = {
     typesafeAgreement: 0.845,
     authoredAccuracy: 0.813,
     url: 'https://huggingface.co/bartowski/Qwen_Qwen3.5-4B-GGUF/resolve/4168f45a16a1290d65a4ec0fa312ae917a4c15d6/Qwen_Qwen3.5-4B-Q4_K_M.gguf',
-    labelBase: 32
-  },
-  'qwen3-0.6b': {
-    name: 'Qwen3 0.6B (Ultra-Compact · 40.7% Jev Agreement)',
-    shortName: 'Qwen3 0.6B',
-    size: '639 MB',
-    requiresWebGPU: false,
-    typesafeAgreement: 0.407,
-    authoredAccuracy: 0.440,
-    url: 'https://huggingface.co/Qwen/Qwen3-0.6B-GGUF/resolve/23749fefcc72300e3a2ad315e1317431b06b590a/Qwen3-0.6B-Q8_0.gguf',
     labelBase: 32
   }
 };
@@ -293,15 +293,24 @@ export const labelsFor = (count) => {
   return Array.from({ length: n }, (_, i) => String.fromCharCode(65 + i));
 };
 const formatEvidenceOption = (ev) => String(ev?.label || ev?.question || '').trim();
-const formatRouterLabel = (label) =>
-  String(label || '')
+const formatRouterLabel = (label) => {
+  const clean = String(label || '')
     .replace(/\s*\([^)]*\)/g, '')
     .trim();
+  return clean.length > 24 ? clean.slice(0, 24).trim() : clean;
+};
 function buildSemanticChunks(buckets, maxChunkSize = 19) {
   const chunks = [];
   const overflow = [];
   for (const bucket of buckets || []) {
     const items = bucket.items || [];
+    if (bucket.key === 'general_other' && items.length > 0 && items.length <= 4) {
+      const neuroChunk = chunks.find((c) => c.key === 'neurological_psychiatric' && c.items.length + items.length <= maxChunkSize);
+      if (neuroChunk) {
+        neuroChunk.items = [...items, ...neuroChunk.items];
+        continue;
+      }
+    }
     if (items.length <= maxChunkSize) {
       if (items.length > 0) chunks.push({ key: bucket.key, label: bucket.label || bucket.key, items });
     } else {
@@ -492,20 +501,24 @@ async function runSingleDirectChoice(stateText, questionText, optionItems, syste
     'Clinical classifier. Reply with one option letter.';
 
   // Prefix-caching layout:
-  // - stateInSystem: pins shared clinical State in system message so all 10 evaluateClinicalState primitives prefill once.
-  // - optionsInSystem: pins fixed chunk/router options in system message so multiple spans share one prefill.
+  // - stateInSystem: pins shared clinical State in system message so all 10 evaluateClinicalState primitives
+  //   and Stage 3 verifyNoulItem checks prefill State once while keeping Question -> Options in the user turn.
+  // - optionsInSystem: pins fixed options in system message (when explicitly requested).
+  // - default: keeps Question BEFORE Options in the user turn so compact models (Qwen3-0.6B) attend accurately to A..T labels.
   let systemContent = baseSystem;
   let userContent;
   if (opts.stateInSystem) {
     systemContent = `${baseSystem}\n\nState:\n${stateText}`;
-    userContent = `Q: ${questionText}\n${optionLines}\nLetter:`;
+    userContent = `Q: ${questionText}\n\nOptions:\n${optionLines}\n\nReply with one letter:`;
   } else if (opts.optionsInSystem) {
     systemContent = `${baseSystem}\n\nOptions:\n${optionLines}`;
     userContent = stateText
-      ? `${stateText}\nQ: ${questionText}\nLetter:`
-      : `Q: ${questionText}\nLetter:`;
+      ? `${stateText}\nQ: ${questionText}\nReply with one letter:`
+      : `Q: ${questionText}\nReply with one letter:`;
   } else {
-    userContent = `State:\n${stateText}\nQ: ${questionText}\n${optionLines}\nLetter:`;
+    userContent = stateText
+      ? `${stateText}\n${questionText}\n\nOptions:\n${optionLines}\n\nReply with one letter:`
+      : `${questionText}\n\nOptions:\n${optionLines}\n\nReply with one letter:`;
   }
 
   const completionReq = {
@@ -640,11 +653,12 @@ function buildPerLocationSiteGrammar(locCount, radCount, siteUnion) {
     fields.push(`"\\"loc_${i}\\":" ws sitelist`);
   }
   if (radCount > 0) {
-    fields.push(`"\\"radiations\\":" ws sitelist`);
+    fields.push(`"\\"radiations\\":" ws radlist`);
   }
   return [
     `root ::= "{" ws ${fields.join(' "," ws ')} ws "}"`,
-    'sitelist ::= "[" ws "]" | "[" ws site ("," ws site)* ws "]"',
+    'sitelist ::= "[" ws "]" | "[" ws site ws "]"',
+    ...(radCount > 0 ? ['radlist ::= "[" ws "]" | "[" ws site ("," ws site)? ws "]"'] : []),
     `site ::= ${siteUnion}`,
     'ws ::= [ \\t\\n]*'
   ].join('\n');
@@ -865,7 +879,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   }
 
   const dedupedText = dedupeRepeatedSentences(cleanNarrative);
-  const boundedNoteText = boundNoteForContext(dedupedText, 3200);
+  const boundedNoteText = boundNoteForContext(dedupedText, 1400);
   const noteContext = `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundedNoteText}`;
   const verifyNoteContext = noteContext;
   const gbnf = getStage2GbnfResources();
@@ -892,10 +906,10 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
 
   try {
     const s1 = await runGbnfJsonCompletion(
-      'Clinical NLP extractor. Decompose every finding in the note into concise, deduplicated atomic phrases in JSON.',
-      `${noteContext}\n\nExtract JSON arrays ([] if none):\n- present_symptoms: affirmed current symptoms\n- pain_locations: anatomical sites of pain/discomfort\n- pain_radiations: sites where pain radiates\n- antecedents: chronic conditions, PMH, allergies, smoking, travel\n- exposures_or_triggers: recent food/allergen/medication/trigger before onset\n- denied_findings: explicitly denied/absent symptoms`,
+      'Clinical NLP extractor. Decompose every finding explicitly written in the note into JSON arrays. Only include words from the note; use [] for empty categories.',
+      `${noteContext}\n\nFill JSON arrays using ONLY findings stated in the Clinical Note ([] if none):\n- present_symptoms\n- pain_locations\n- pain_radiations\n- antecedents\n- exposures_or_triggers\n- denied_findings`,
       stage1Grammar,
-      140
+      100
     );
     if (s1?.parsed && typeof s1.parsed === 'object') {
       decomposed = {
@@ -942,10 +956,10 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
   const triggerSpans = decomposed.exposures_or_triggers.slice(0, 2);
   const isFallbackFullNote = posSpans.length === 1 && (posSpans[0] === cleanNarrative || posSpans[0] === boundedNoteText);
 
-  const buildRouterOpts = (chunks, noneDesc) => [
+  const buildRouterOpts = (chunks, noneDesc, maxPreview = 10) => [
     ...chunks.map((ch, idx) => {
       const items = ch.items || ch;
-      const preview = items.slice(0, 8).map((ev) => formatRouterLabel(ev.label)).join(', ');
+      const preview = items.slice(0, maxPreview).map((ev) => formatRouterLabel(ev.label)).join(', ');
       const header = ch.label ? `${ch.label}: ` : '';
       return {
         key: String(idx),
@@ -962,13 +976,13 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       prob: routerProbs[String(idx)] ?? 0
     })).sort((a, b) => b.prob - a.prob);
     if (ranked.length === 0) return [];
-    // Skip chunk scan when router strongly indicates the span has no DDXPlus concept
-    if (noneProb >= 0.55 && ranked[0].prob < 0.25) return [];
+    // Only skip chunk scan when router overwhelmingly indicates no DDXPlus concept exists
+    if (noneProb >= 0.88 && ranked[0].prob < 0.08) return [];
     if (ranked.length <= minTop) return ranked.map((r) => r.idx);
     const needSecond =
-      ranked[0].prob < 0.38 &&
+      ranked[0].prob < 0.3 &&
       ranked[1].prob >= 0.22 &&
-      ranked[1].prob >= ranked[0].prob * 0.55;
+      ranked[1].prob >= ranked[0].prob * 0.6;
     const k = needSecond ? maxTop : minTop;
     return ranked.slice(0, k).map((r) => r.idx);
   };
@@ -1002,7 +1016,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
             '',
             `Affirmed symptom: ${JSON.stringify(posSpans[si])}`,
             symRouterOpts,
-            { systemPrompt: symRouterPrompt, optionsInSystem: true, cachePrompt: true }
+            { systemPrompt: symRouterPrompt, cachePrompt: true }
           );
           for (const ci of selectTopChunks(rRes.probabilities, gbnf.symChunks.length, 1, 2)) {
             if (!posChunkAssignments.has(ci)) posChunkAssignments.set(ci, []);
@@ -1014,7 +1028,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
             '',
             `Denied symptom (ignore negation): ${JSON.stringify(negSpans[si])}`,
             symRouterOpts,
-            { systemPrompt: symRouterPrompt, optionsInSystem: true, cachePrompt: true }
+            { systemPrompt: symRouterPrompt, cachePrompt: true }
           );
           for (const ci of selectTopChunks(rRes.probabilities, gbnf.symChunks.length, 1, 2)) {
             if (!negChunkAssignments.has(ci)) negChunkAssignments.set(ci, []);
@@ -1030,7 +1044,7 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         const chunk = gbnf.symChunks[ci].items || gbnf.symChunks[ci];
         const chunkOptions = [
           ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
-          { key: 'NONE', description: 'None match' }
+          { key: 'NONE', description: 'None of the above match' }
         ];
         for (const si of posSIs) {
           const spanPhrase = posSpans[si];
@@ -1038,14 +1052,14 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
             '',
             `Affirmed symptom: ${JSON.stringify(spanPhrase)}`,
             chunkOptions,
-            { systemPrompt: symChunkSystemPrompt, optionsInSystem: true, cachePrompt: true }
+            { systemPrompt: symChunkSystemPrompt, cachePrompt: true }
           );
           const noneProb = res.probabilities.NONE ?? 0;
           const ranked = chunk
             .map((ev) => ({ code: ev.code, prob: res.probabilities[ev.code] ?? 0, span: spanPhrase, chunkIdx: ci }))
             .filter((x) => x.prob > noneProb && x.prob >= 0.04)
             .sort((a, b) => b.prob - a.prob);
-          if (ranked[0] && ranked[0].prob >= 0.25) posPrimaryBySpan[si].push(ranked[0]);
+          if (ranked[0] && ranked[0].prob >= 0.2) posPrimaryBySpan[si].push(ranked[0]);
           if (ranked[1]) posRunnerUpBySpan[si].push(ranked[1]);
         }
         for (const si of negSIs) {
@@ -1054,14 +1068,14 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
             '',
             `Denied symptom (concept ruled out): ${JSON.stringify(spanPhrase)}`,
             chunkOptions,
-            { systemPrompt: symChunkSystemPrompt, optionsInSystem: true, cachePrompt: true }
+            { systemPrompt: symChunkSystemPrompt, cachePrompt: true }
           );
           const noneProb = res.probabilities.NONE ?? 0;
           const ranked = chunk
             .map((ev) => ({ code: ev.code, prob: res.probabilities[ev.code] ?? 0, span: spanPhrase, chunkIdx: ci }))
             .filter((x) => x.prob > noneProb && x.prob >= 0.04)
             .sort((a, b) => b.prob - a.prob);
-          if (ranked[0] && ranked[0].prob >= 0.25) negPrimaryBySpan[si].push(ranked[0]);
+          if (ranked[0] && ranked[0].prob >= 0.2) negPrimaryBySpan[si].push(ranked[0]);
           if (ranked[1]) negRunnerUpBySpan[si].push(ranked[1]);
         }
       }
@@ -1168,19 +1182,19 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     const locLines = locationPhrases.map((p, idx) => `- loc_${idx} (${JSON.stringify(p)})`).join('\n');
     const radLine = hasRad ? `\n- radiations (${JSON.stringify(decomposed.pain_radiations)})` : '';
     const siteNoteContext =
-      boundedNoteText.length > 1400
-        ? `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundNoteForContext(boundedNoteText, 1205, 0.75)}`
+      boundedNoteText.length > 600
+        ? `Patient: ${normalizedAge}yo ${normalizedSex}\nClinical Note: ${boundNoteForContext(boundedNoteText, 600, 0.75)}`
         : verifyNoteContext;
-    const sitePrompt = `${siteNoteContext}\n\nMap each pain location to 1-2 exact labels from the allowed sites:\n${locLines}${radLine}\nConvention: trunk/back -> thoracic spine, posterior chest wall, or scapula (not head/neck unless head/neck pain is stated); abdomen -> belly, flank, epigastric, hypochondrium, or iliac fossa.\n\nAllowed sites:\n${gbnf.siteListText}`;
+    const sitePrompt = `${siteNoteContext}\n\nMap each pain location to 1 exact label from the allowed sites:\n${locLines}${radLine}\nMapping guide: back pain -> thoracic spine or lumbar spine; abdominal pain -> belly, epigastric, or flank(R); chest pain -> upper chest or lower chest.\n\nAllowed sites:\n${gbnf.siteListText}`;
 
     emitStage(3, 'Stage 3/4 · Mapping anatomy & history...');
     await yieldTurn();
     try {
       const s2b = await runGbnfJsonCompletion(
-        'You are a clinical anatomy mapper. Map each pain location to 1-2 exact labels from the allowed DDXPlus site list in JSON.',
+        'You are a clinical anatomy mapper. Map each pain location to 1 exact label from the allowed DDXPlus site list in JSON.',
         sitePrompt,
         siteGrammar,
-        48
+        32
       );
       for (let i = 0; i < locationPhrases.length; i += 1) {
         const spanPhrase = locationPhrases[i];
@@ -1218,11 +1232,11 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
 
   // Stage 2C: Coarse-to-Fine 1-token choice() grounding for Antecedents (ev.label router -> Top-2 chunks, fallback to remaining if unmapped)
   if (antSpans.length > 0) {
-    const antRouterOpts = buildRouterOpts(gbnf.antChunks, 'None match');
+    const antRouterOpts = buildRouterOpts(gbnf.antChunks, 'None match', 7);
     const antRouterPrompt =
-      'You are a clinical medical-history router. Pick the antecedent group matching the phrase, or NONE.';
+      'You are a clinical medical-history router. Pick the option group matching the clinical phrase, or NONE.';
     const antSystemPrompt =
-      'You are a clinical medical-history mapper. Match the target medical history/risk phrase to the single best DDXPlus antecedent option below, or NONE.';
+      'You are a clinical medical-history mapper. Match the target clinical phrase to the single best matching DDXPlus option below, or NONE.';
     const antPrimaryBySpan = antSpans.map(() => []);
     const antCheckedBySpan = antSpans.map(() => new Set());
     try {
@@ -1230,9 +1244,9 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       for (let si = 0; si < antSpans.length; si += 1) {
         const rRes = await runSingleDirectChoice(
           '',
-          `History/risk phrase: ${JSON.stringify(antSpans[si])}`,
+          `Clinical phrase: ${JSON.stringify(antSpans[si])}`,
           antRouterOpts,
-          { systemPrompt: antRouterPrompt, optionsInSystem: true, cachePrompt: true }
+          { systemPrompt: antRouterPrompt, cachePrompt: true }
         );
         for (const ci of selectTopChunks(rRes.probabilities, gbnf.antChunks.length, 1, 2)) {
           if (!antChunkAssignments.has(ci)) antChunkAssignments.set(ci, []);
@@ -1244,19 +1258,15 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         const sis = antChunkAssignments.get(ci) || [];
         if (sis.length === 0) continue;
         const chunk = gbnf.antChunks[ci].items || gbnf.antChunks[ci];
-        const chunkOptions = [
-          ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
-          { key: 'NONE', description: 'None match' }
-        ];
+        const chunkOptions = chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) }));
         for (const si of sis) {
           const spanPhrase = antSpans[si];
           const res = await runSingleDirectChoice(
             '',
-            `History/risk phrase: ${JSON.stringify(spanPhrase)}`,
+            `Clinical phrase: ${JSON.stringify(spanPhrase)}`,
             chunkOptions,
-            { systemPrompt: antSystemPrompt, optionsInSystem: true, cachePrompt: true }
+            { systemPrompt: antSystemPrompt, cachePrompt: true }
           );
-          const noneProb = res.probabilities.NONE ?? 0;
           let bestCode = null;
           let bestProb = -1;
           for (const ev of chunk) {
@@ -1266,46 +1276,8 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
               bestCode = ev.code;
             }
           }
-          if (bestCode && bestProb > noneProb && bestProb >= 0.25) {
+          if (bestCode && bestProb >= 0.2) {
             antPrimaryBySpan[si].push({ code: bestCode, prob: bestProb, span: spanPhrase });
-          }
-        }
-      }
-
-      // Bounded fallback: check at most 1 additional top-ranked chunk for unmapped antecedent spans if within budget
-      const unmappedAntSIs = antSpans.map((_, si) => si).filter((si) => antPrimaryBySpan[si].length === 0);
-      if (unmappedAntSIs.length > 0 && !isOverBudget()) {
-        for (let ci = 0; ci < gbnf.antChunks.length; ci += 1) {
-          if (isOverBudget()) break;
-          const sis = unmappedAntSIs.filter((si) => !antCheckedBySpan[si].has(ci) && antCheckedBySpan[si].size < 3);
-          if (sis.length === 0) continue;
-          const chunk = gbnf.antChunks[ci].items || gbnf.antChunks[ci];
-          const chunkOptions = [
-            ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
-            { key: 'NONE', description: 'None of the above match this medical history phrase' }
-          ];
-          for (const si of sis) {
-            antCheckedBySpan[si].add(ci);
-            const spanPhrase = antSpans[si];
-            const res = await runSingleDirectChoice(
-              'Task: Map one isolated medical history / risk factor phrase to the best matching DDXPlus antecedent option.',
-              `Target medical history / risk factor phrase: ${JSON.stringify(spanPhrase)}\nSelect the best matching DDXPlus antecedent option (or NONE).`,
-              chunkOptions,
-              { systemPrompt: antSystemPrompt, optionsInSystem: true, cachePrompt: true }
-            );
-            const noneProb = res.probabilities.NONE ?? 0;
-            let bestCode = null;
-            let bestProb = -1;
-            for (const ev of chunk) {
-              const p = res.probabilities[ev.code] ?? 0;
-              if (p > bestProb) {
-                bestProb = p;
-                bestCode = ev.code;
-              }
-            }
-            if (bestCode && bestProb > noneProb && bestProb >= 0.25) {
-              antPrimaryBySpan[si].push({ code: bestCode, prob: bestProb, span: spanPhrase });
-            }
           }
         }
       }
@@ -1344,10 +1316,10 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       verifyNoteContext,
       `${questionPrefix}: ${descText}`,
       [
-        { key: 'yes', description: 'Yes · supported by the clinical note' },
-        { key: 'no', description: 'No · not supported by the clinical note' }
+        { key: 'yes', description: 'Yes · stated in the clinical note' },
+        { key: 'no', description: 'No · not mentioned in the clinical note' }
       ],
-      { systemPrompt: sysPrompt, optionsInSystem: true, cachePrompt: true }
+      { systemPrompt: sysPrompt, stateInSystem: true, cachePrompt: true }
     );
     const qConf = Number((check.probabilities.yes ?? 0.5).toFixed(3));
     if (qConf >= 0.45 || !qText || qText === item.label || qConf < (allowLabelFallback ? 0.15 : 0.22) || isOverBudget()) {
@@ -1358,10 +1330,10 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
       verifyNoteContext,
       `${questionPrefix} "${item.label}" (${qText}) for this patient?`,
       [
-        { key: 'yes', description: 'Yes · supported by the clinical note' },
-        { key: 'no', description: 'No · not supported by the clinical note' }
+        { key: 'yes', description: 'Yes · stated in the clinical note' },
+        { key: 'no', description: 'No · not mentioned in the clinical note' }
       ],
-      { systemPrompt: sysPrompt, optionsInSystem: true, cachePrompt: true }
+      { systemPrompt: sysPrompt, stateInSystem: true, cachePrompt: true }
     );
     const lblConf = Number((lblCheck.probabilities.yes ?? 0.5).toFixed(3));
     return Math.max(qConf, lblConf);
@@ -1444,10 +1416,10 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
     }
   }
 
-  // Context-disambiguated grounding for Stage 1 exposures_or_triggers (bounded to 2 triggers & Top-1/Top-2 chunks)
+  // Context-disambiguated grounding for Stage 1 exposures_or_triggers + unverified antecedents (bounded to 2 items)
   const contextTriggers = [
     ...triggerSpans.map((phrase) => ({ phrase, isAntecedentFallback: false })),
-    ...antSpans.filter((_, si) => !verifiedAntSpanIndices.has(si)).slice(0, 1).map((phrase) => ({ phrase, isAntecedentFallback: true }))
+    ...antSpans.filter((_, si) => !verifiedAntSpanIndices.has(si)).slice(0, 2).map((phrase) => ({ phrase, isAntecedentFallback: true }))
   ].slice(0, 2);
   if (contextTriggers.length > 0 && !isOverBudget()) {
     const triggerNoteContext =
@@ -1463,19 +1435,19 @@ async function extractClinicalFindings({ requestId = null, narrative = '', age =
         triggerNoteContext,
         `Exposure or trigger phrase in note: ${JSON.stringify(phrase)}\nWhich symptom/exposure group could this correspond to?`,
         symRouterOpts,
-        { systemPrompt: symRouterPrompt, optionsInSystem: true, cachePrompt: true }
+        { systemPrompt: symRouterPrompt, cachePrompt: true }
       );
-      for (const ci of selectTopChunks(rRes.probabilities, gbnf.symChunks.length, 1, 2)) {
+      for (const ci of selectTopChunks(rRes.probabilities, gbnf.symChunks.length, 1, 1)) {
         const chunk = gbnf.symChunks[ci].items || gbnf.symChunks[ci];
         const chunkOptions = [
           ...chunk.map((ev) => ({ key: ev.code, description: formatEvidenceOption(ev) })),
-          { key: 'NONE', description: 'None of the above match this phrase' }
+          { key: 'NONE', description: 'None of the above match' }
         ];
         const res = await runSingleDirectChoice(
           triggerNoteContext,
           `Exposure/trigger phrase in context of note: ${JSON.stringify(phrase)}\nSelect the best matching DDXPlus option (or NONE).`,
           chunkOptions,
-          { systemPrompt: symChunkSystemPrompt, optionsInSystem: true, cachePrompt: true }
+          { systemPrompt: symChunkSystemPrompt, cachePrompt: true }
         );
         const noneProb = res.probabilities.NONE ?? 0;
         const top = chunk

@@ -36,8 +36,8 @@ Classify patient symptoms and medical antecedents across 49 DDXPlus pathologies 
    - Weights each clinical finding by its rarity and pathognomonic specificity \`IC(e) = -ln P(e)\`.
 4. **Validated Clinical Decision Rules & Sequential Active Inquiry**:
    - Computes Modified **HEART Pathway**, **Wells PE Criteria**, **CURB-65**, **ESI v4 Triage Level (1–5)**, and Shannon entropy reduction \`IG(S) = H(D) - E[H(D|S)]\` to recommend the highest-yield next clinical questions.
-5. **TypeSafe System One (\`jev-latest\`) & In-Browser OpenJev (\`MiniCPM5-2B\` Default)**:
-   - Evaluates 10 parallel typed primitives (\`choice\`, \`score\`, \`noul\`) in one \`POST /v1/systemone\` batch call, or runs **MiniCPM5-2B** (reliable fast-boot default) / **Qwen3.5-4B** via \`@wllama/wllama\` 1-token direct option logit readout.
+5. **TypeSafe System One (\`jev-latest\`) & In-Browser OpenJev (\`Qwen3-0.6B\` Fast Default)**:
+   - Evaluates 10 parallel typed primitives (\`choice\`, \`score\`, \`noul\`) in one \`POST /v1/systemone\` batch call, or runs **Qwen3-0.6B** (fast low-RAM default, 639 MB) / **MiniCPM5-2B** / **Qwen3.5-4B** via \`@wllama/wllama\` 1-token direct option logit readout.
 
 ## API Endpoints
 - \`GET http://${host}/api/catalog\` · Retrieve the 49 DDXPlus pathologies, 223 evidences, 6 organ system families, and 10 featured clinical presets.
@@ -135,7 +135,7 @@ export function createAppServer() {
             description:
               'Science-Baked Clinical Differential Diagnosis & Triage Studio powered by QMR-DT / Phrank Information Content, DDXPlus (49 Pathologies, 223 Evidences), and TypeSafe System One (jev-latest) + In-Browser OpenJev (MiniCPM5-2B / Qwen3.5-4B)',
             model: 'jev-latest',
-            inBrowserTopModel: 'openjev/minicpm5-2b',
+            inBrowserTopModel: 'openjev/qwen3-0.6b',
             sdk: '@typesafe-ai/sdk',
             endpoints: {
               catalog: '/api/catalog',
@@ -163,7 +163,7 @@ export function createAppServer() {
           engine: {
             provider: 'TypeSafe AI',
             model: 'jev-latest',
-            inBrowserDefault: 'openjev:minicpm5-2b',
+            inBrowserDefault: 'openjev:qwen3-0.6b',
             sdk: '@typesafe-ai/sdk v0.6.0',
             liveJevReady: hasApiKey
           },

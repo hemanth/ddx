@@ -60,10 +60,10 @@ test('DDXPlus Knowledge Base contains all 49 ICD-10 pathologies and 223 evidence
   assert.ok(DDXPLUS_KB.featuredPresets.length >= 10);
 });
 
-test('OpenJev browser worker preserves all 3 model tiers with reliable MiniCPM5-2B default first', () => {
+test('OpenJev browser worker preserves all 3 model tiers with fast low-RAM Qwen3-0.6B default first', () => {
   const modelKeys = Object.keys(OPENJEV_MODELS);
-  assert.equal(DEFAULT_OPENJEV_MODEL_ID, 'minicpm5-2b');
-  assert.deepEqual(modelKeys, ['minicpm5-2b', 'qwen3.5-4b', 'qwen3-0.6b']);
+  assert.equal(DEFAULT_OPENJEV_MODEL_ID, 'qwen3-0.6b');
+  assert.deepEqual(modelKeys, ['qwen3-0.6b', 'minicpm5-2b', 'qwen3.5-4b']);
   assert.equal(OPENJEV_MODELS['minicpm5-2b'].typesafeAgreement, 0.637);
   assert.equal(OPENJEV_MODELS['qwen3.5-4b'].typesafeAgreement, 0.845);
 });
@@ -1465,7 +1465,7 @@ test('F5/F6/F7: Cloud Pass-1 child gating, mergeOpenJevEvaluation ESI/orderSet s
     assert.equal(catResp.headers.get('cross-origin-opener-policy'), 'same-origin');
     assert.equal(catResp.headers.get('cross-origin-embedder-policy'), 'credentialless');
     const catJson = await catResp.json();
-    assert.equal(catJson.engine.inBrowserDefault, 'openjev:minicpm5-2b');
+    assert.equal(catJson.engine.inBrowserDefault, 'openjev:qwen3-0.6b');
 
     const clsResp = await fetch(`http://127.0.0.1:${port}/api/classify`, {
       method: 'POST',
@@ -1899,11 +1899,11 @@ test('M3 Regression: classify.js PAIN_CHILD_BASES (E_56/E_58/E_59) parent-denial
     );
   }
 
-  // 3. catalog.js inBrowserDefault === 'openjev:minicpm5-2b' & HEAD returns 200
+  // 3. catalog.js inBrowserDefault === 'openjev:qwen3-0.6b' & HEAD returns 200
   const catGetResp = await cloudCatalogGet({ env: {} });
   assert.equal(catGetResp.status, 200);
   const catJson = await catGetResp.json();
-  assert.equal(catJson.engine.inBrowserDefault, 'openjev:minicpm5-2b');
+  assert.equal(catJson.engine.inBrowserDefault, 'openjev:qwen3-0.6b');
   assert.equal(catJson.conditions.length, 49);
   assert.equal(Object.keys(catJson.evidences).length, 223);
 
@@ -2077,4 +2077,57 @@ test('Sparse certainty calibration & diagnostic specificity: back pain + bloatin
   const localMatcher = fs.readFileSync(path.join(REPO_ROOT, 'public', 'symptom-matcher.js'), 'utf8');
   const cloudMatcher = fs.readFileSync('/Users/lika/labs/h3manth-apps/public/ai/ddx/symptom-matcher.js', 'utf8');
   assert.equal(localMatcher, cloudMatcher, 'public/symptom-matcher.js and h3manth-apps/public/ai/ddx/symptom-matcher.js must stay in 100% parity');
+});
+
+test('ACS cardiac-ischemia anchor guard: back pain + anxious + bloating never ranks NSTEMI/STEMI or Angina #1', async () => {
+  const acsIds = new Set(['possible_nstemi_stemi', 'unstable_angina', 'stable_angina']);
+
+  // 1. Back pain (thoracic spine) + anxiety (E_16) + bloating (E_30)
+  const thoracicAnxious = await classifySymptomsWithTypeSafe(
+    { evidences: ['E_30', 'E_16', 'E_53', 'E_55_@_V_39'], age: 45, sex: 'M' },
+    { qmrOnly: true }
+  );
+  assert.equal(thoracicAnxious.winner.id, 'panic_attack');
+  assert.equal(
+    thoracicAnxious.rankedCandidates.slice(0, 3).some((c) => acsIds.has(c.id)),
+    false,
+    `ACS must not appear in top 3 without cardiac anchors, got ${thoracicAnxious.rankedCandidates.slice(0, 3).map((c) => c.id)}`
+  );
+  for (const id of acsIds) {
+    const row = thoracicAnxious.telemetry.allPathologyScores.find((c) => c.id === id);
+    assert.equal(row.missingPathognomonicAnchor, true, `${id} should flag missingPathognomonicAnchor`);
+  }
+  assert.ok(thoracicAnxious.routing.primaryConfidence < 0.65);
+  assert.equal(thoracicAnxious.routing.gate, 'ACTIVE_INQUIRY_REQUIRED');
+
+  // 2. Accidental posterior chest wall (E_55_@_V_171) + anxiety + bloating
+  const postChestAnxious = await classifySymptomsWithTypeSafe(
+    { evidences: ['E_30', 'E_16', 'E_53', 'E_55_@_V_171'], age: 45, sex: 'M' },
+    { qmrOnly: true }
+  );
+  assert.equal(postChestAnxious.winner.id, 'panic_attack');
+  assert.equal(acsIds.has(postChestAnxious.winner.id), false);
+  assert.ok(postChestAnxious.routing.primaryConfidence < 0.65);
+  assert.equal(postChestAnxious.routing.gate, 'ACTIVE_INQUIRY_REQUIRED');
+
+  // 3. Back pain (thoracic spine) + bloating even if anxiety wasn't extracted
+  const thoracicBloating = await classifySymptomsWithTypeSafe(
+    { evidences: ['E_30', 'E_53', 'E_55_@_V_39'], age: 45, sex: 'M' },
+    { qmrOnly: true }
+  );
+  assert.equal(acsIds.has(thoracicBloating.winner.id), false);
+  assert.notEqual(thoracicBloating.winner.id, 'inguinal_hernia');
+  assert.equal(thoracicBloating.winner.id, 'gerd');
+  assert.equal(thoracicBloating.routing.gate, 'ACTIVE_INQUIRY_REQUIRED');
+
+  // 4. Positive control: real NSTEMI/STEMI with anterior chest pain + diaphoresis + CV risks preserves ESI 1
+  const realAcs = await classifySymptomsWithTypeSafe(
+    { evidences: ['E_14', 'E_50', 'E_53', 'E_55_@_V_101', 'E_66', 'E_104', 'E_69', 'E_105'], age: 64, sex: 'M' },
+    { qmrOnly: true }
+  );
+  assert.ok(acsIds.has(realAcs.winner.id), `Expected ACS winner on real ischemic vignette, got ${realAcs.winner.id}`);
+  assert.equal(realAcs.winner.missingPathognomonicAnchor, false);
+  assert.equal(realAcs.routing.esiLevel, 1);
+  assert.equal(realAcs.routing.gate, 'RED_FLAG_EMERGENCY_ESCALATION');
+  assert.ok(realAcs.routing.primaryConfidence >= 0.85);
 });
