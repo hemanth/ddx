@@ -994,11 +994,7 @@ details.reveal-card.is-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 2px 8px;
-  border-radius: 6px;
-  background: rgba(255, 255, 255, 0.12);
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  color: #ffffff;
+  color: var(--card-dim);
   font-size: 0.82rem;
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -1006,23 +1002,16 @@ details.reveal-card.is-visible {
 
 .mono-badge {
   font-family: var(--font-mono);
-  font-size: 0.86rem;
+  font-size: 0.8rem;
   font-weight: 500;
-  padding: 5px 12px;
-  border-radius: 8px;
-  background: rgba(255, 255, 255, 0.07);
-  border: 1px solid var(--card-border);
-  color: var(--card-text);
+  color: var(--card-muted);
 }
 
 .gate-badge {
   font-family: var(--font-mono);
-  font-size: 0.88rem;
+  font-size: 0.84rem;
   font-weight: 600;
-  padding: 6px 14px;
-  border-radius: 8px;
-  background: #f4f4f6;
-  color: #111111;
+  color: var(--card-text);
 }
 
 /* DIV 1: MONUMENTAL RAGA VERDICT CARD */
@@ -1592,13 +1581,9 @@ audio {
 /* ClinJev Clinical Intake & Evidence Workbench Extensions */
 .brand-sub-badge {
   font-family: var(--font-mono);
-  font-size: 0.72rem;
+  font-size: 0.78rem;
   font-weight: 500;
   color: var(--text-muted);
-  border: 1px solid rgba(17, 17, 17, 0.16);
-  border-radius: 6px;
-  padding: 2px 8px;
-  background: rgba(255, 255, 255, 0.65);
 }
 
 .intake-grid {
@@ -1724,21 +1709,33 @@ audio {
 }
 
 .evidence-chip {
-  display: inline-flex;
+  display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  background: var(--card-well);
-  border: 1px solid var(--card-border-strong);
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
   color: var(--card-text);
-  border-radius: 8px;
-  padding: 6px 11px;
+  border-radius: 4px;
+  padding: 5px 6px;
   font-size: 0.82rem;
-  line-height: 1.3;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.evidence-chip:last-child {
+  border-bottom: none;
+}
+
+.evidence-chip:hover {
+  background: rgba(255, 255, 255, 0.05);
 }
 
 .evidence-chip.antecedent {
-  border-style: dashed;
-  border-color: rgba(255, 255, 255, 0.22);
+  color: var(--card-muted);
 }
 
 .chip-code {
@@ -1880,11 +1877,9 @@ audio {
 .voi-q-gain {
   font-family: var(--font-mono);
   font-size: 0.74rem;
-  background: #f4f4f6;
-  color: #111111;
-  font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 4px;
+  color: var(--card-muted);
+  font-weight: 500;
+  white-space: nowrap;
 }
 
 .voi-q-sub {
@@ -1988,6 +1983,13 @@ audio {
   border: 1px solid var(--card-border);
   border-radius: 8px;
   padding: 8px 10px;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.ros-item-card:hover {
+  background: rgba(255, 255, 255, 0.07);
+  border-color: var(--card-border-strong);
 }
 
 .ros-item-card.is-pos {
@@ -2094,8 +2096,8 @@ audio {
 
 .chart-chip-row {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .empty-chart-hint {
@@ -2113,13 +2115,11 @@ audio {
   cursor: pointer;
   padding: 0;
   text-align: left;
+  flex: 1;
 }
 
 .evidence-chip.denied-chip {
-  border-style: dashed;
-  border-color: rgba(240, 80, 50, 0.55);
-  background: rgba(240, 80, 50, 0.08);
-  color: #ffd7ce;
+  color: #ffb4a2;
 }
 
 /* Card 01: Red Flag Clinical Alert, Order Sets & MDM Note Copy */
@@ -2127,6 +2127,8 @@ audio {
   background: var(--brand-accent);
   color: #ffffff;
   border-color: var(--brand-accent);
+  padding: 5px 12px;
+  border-radius: 6px;
 }
 
 .btn-copy-mdm {
@@ -2238,6 +2240,13 @@ audio {
   gap: 8px;
   cursor: pointer;
   width: 100%;
+  padding: 4px 6px;
+  border-radius: 6px;
+  transition: background 0.12s ease;
+}
+
+.order-check-label:hover {
+  background: rgba(255, 255, 255, 0.05);
 }
 
 .order-checkbox {
@@ -2273,20 +2282,18 @@ audio {
 
 .order-cat-tag {
   font-family: var(--font-mono);
-  font-size: 0.66rem;
+  font-size: 0.68rem;
   font-weight: 600;
   letter-spacing: 0.04em;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.08);
-  border: 1px solid var(--card-border);
-  color: var(--card-muted);
-  margin-right: 5px;
+  color: var(--card-dim);
+  margin-right: 7px;
 }
 
 .order-cat-tag.urgent {
-  background: rgba(240, 80, 50, 0.16);
-  border-color: rgba(240, 80, 50, 0.48);
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(240, 80, 50, 0.18);
+  border: 1px solid rgba(240, 80, 50, 0.48);
   color: #ffd7ce;
 }
 
@@ -2485,15 +2492,15 @@ audio {
 
 .cdr-tier-pill {
   font-family: var(--font-mono);
-  font-size: 0.68rem;
-  font-weight: 600;
-  padding: 2px 6px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.08);
+  font-size: 0.72rem;
+  font-weight: 500;
   color: var(--card-muted);
 }
 
 .cdr-tier-pill.high {
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 4px;
   background: var(--brand-accent);
   color: #ffffff;
 }
@@ -2527,42 +2534,56 @@ audio {
 
 .ddx-reasoning-row {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-direction: column;
+  gap: 5px;
   margin-top: 8px;
-}
-
-.ddx-ev-pill {
   font-family: var(--font-mono);
-  font-size: 0.72rem;
-  padding: 3px 8px;
-  border-radius: 5px;
-  line-height: 1.3;
+  font-size: 0.74rem;
+  line-height: 1.45;
 }
 
-.ddx-ev-pill.matched {
-  background: rgba(255, 255, 255, 0.11);
-  color: #ffffff;
-  border: 1px solid rgba(255, 255, 255, 0.24);
+.ddx-ev-line {
+  color: var(--card-muted);
 }
 
-.ddx-ev-pill.denied {
-  background: rgba(240, 80, 50, 0.12);
-  color: #ffd7ce;
-  border: 1px dashed rgba(240, 80, 50, 0.55);
+.ddx-ev-line.matched {
+  color: var(--card-text);
+}
+
+.ddx-ev-line.denied {
+  color: #ffb4a2;
+}
+
+.ddx-ask-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  color: var(--card-dim);
 }
 
 .ddx-ev-pill.missing {
   background: transparent;
   color: var(--card-muted);
-  border: 1px dashed rgba(255, 255, 255, 0.2);
+  border: none;
+  padding: 0;
+  font-family: var(--font-mono);
+  font-size: 0.73rem;
   cursor: pointer;
-  transition: all 0.12s ease;
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 3px;
+  transition: color 0.12s ease;
 }
 
 .ddx-ev-pill.missing:hover {
   color: #ffffff;
-  border-color: rgba(255, 255, 255, 0.5);
-  background: rgba(255, 255, 255, 0.08);
+  text-decoration-style: solid;
+}
+
+.choice-meta-inline {
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  color: var(--card-dim);
 }
 

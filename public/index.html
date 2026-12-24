@@ -22,7 +22,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="describedby" href="./.well-known/agent-card.json" type="application/json" />
   <link rel="describedby" href="./llms.txt" type="text/plain" />
-  <link rel="stylesheet" href="./styles.css?v=5" />
+  <link rel="stylesheet" href="./styles.css?v=6" />
 </head>
 <body>
   <!-- Subtle Top Utility Bar -->
@@ -364,10 +364,10 @@
   <main class="page-flow">
     <!-- 1. PHYSICIAN-FOCUSED HERO STAGE -->
     <section class="hero-stage">
-      <div class="hero-eyebrow">DDX · DIFFERENTIAL · 49 ICD-10 PATHOLOGIES · QMR-DT BAYESIAN + SYSTEM ONE</div>
+      <div class="hero-eyebrow">49 ICD-10 PATHOLOGIES · QMR-DT BAYESIAN + SYSTEM ONE</div>
       <h1>DDx · <em>Differential.</em></h1>
       <p class="hero-lead">
-        Document HPI in plain clinical text (including pertinent negatives like <em>“denies fever, no hemoptysis”</em>), toggle Review of Systems (<strong>+ Present</strong> / <strong>− Denies</strong>), and review ranked ICD-10 differentials, bedside risk scores, targeted history questions, and EHR-ready MDM notes.
+        Enter an HPI note or toggle Review of Systems to rank differentials, bedside risk scores, and next history questions.
       </p>
     </section>
 
@@ -376,11 +376,11 @@
       <!-- 01: Clinical Case Vignettes + Blank Patient Reset -->
       <div class="ingest-samples-bar" style="margin-top:0; padding-top:0; border-top:none; margin-bottom:14px;">
         <div class="ingest-samples-header">
-          <span class="samples-label">01 · SELECT A CLINICAL PRESENTATION VIGNETTE (OR START A BLANK PATIENT CHART):</span>
-          <div style="display:flex; align-items:center; gap:8px;">
+          <span class="samples-label">01 · CLINICAL VIGNETTE</span>
+          <div style="display:flex; align-items:center; gap:10px;">
             <span class="mono-badge" id="active-case-id-badge">CASE: STEMI / ACS</span>
             <button type="button" class="btn-secondary-sm" id="btn-new-patient" title="Clear chart and start a blank patient encounter">
-              + New Blank Patient
+              + Blank Patient
             </button>
           </div>
         </div>
@@ -393,14 +393,14 @@
       <div class="intake-grid">
         <div class="intake-left">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            <label for="clinical-narrative-input" class="mono-label">02 · HPI / CLINICAL PRESENTATION NOTE (SYSTEM ONE EXTRACTS + POSITIVES &amp; − PERTINENT NEGATIVES):</label>
+            <label for="clinical-narrative-input" class="mono-label">02 · HPI NOTE</label>
             <span class="mono-badge" id="nlp-parse-status-badge">System One Ready · Zero Regex</span>
           </div>
           <textarea
             id="clinical-narrative-input"
             class="studio-textarea"
             rows="3"
-            placeholder="Type HPI note (e.g., 58yo M with crushing substernal chest pain at rest radiating to jaw and diaphoresis; denies fever, no cough or hemoptysis. PMH: HTN, DM2, smoker)..."
+            placeholder="58yo M with crushing substernal chest pain radiating to jaw, diaphoresis; denies fever or hemoptysis..."
           ></textarea>
         </div>
 
@@ -432,7 +432,7 @@
         <div class="evidence-picker-header">
           <div>
             <span class="samples-label">
-              03 · REVIEW OF SYSTEMS (ROS) &amp; PMH CHARTING (<span id="active-pos-count">0</span> PRESENT · <span id="active-neg-count">0</span> DENIED):
+              03 · REVIEW OF SYSTEMS (<span id="active-pos-count">0</span> PRESENT · <span id="active-neg-count">0</span> DENIED)
             </span>
           </div>
           <div class="evidence-picker-controls">
@@ -440,9 +440,9 @@
               type="search"
               id="evidence-search-input"
               class="studio-input evidence-search"
-              placeholder="Search 223 symptoms or risk factors to mark [+ Present] or [− Denies]..."
+              placeholder="Search 223 symptoms or risk factors..."
             />
-            <button type="button" class="btn-text-toggle" id="btn-clear-evidences">Reset Chart</button>
+            <button type="button" class="btn-text-toggle" id="btn-clear-evidences">Reset</button>
           </div>
         </div>
 
@@ -546,12 +546,9 @@
       <!-- CARD 02: INTERACTIVE BEDSIDE HISTORY QUESTIONS (YES / NO) -->
       <section class="stream-card reveal-card" data-reveal-step="2">
         <div class="card-eyebrow-row">
-          <span class="step-tag"><span class="step-num">02</span> BEDSIDE HISTORY: HIGHEST-YIELD QUESTIONS TO NARROW THE DIFFERENTIAL</span>
+          <span class="step-tag"><span class="step-num">02</span> NEXT HISTORY QUESTIONS</span>
           <span class="mono-badge" id="entropy-stats-badge">Diagnostic Uncertainty: 0.00 bits</span>
         </div>
-        <p class="primitive-desc">
-          Unasked clinical questions ranked by expected Shannon information gain. Click <strong>+ Yes (Present)</strong> or <strong>− No (Denies)</strong> as you interview the patient to update the Bayesian posterior in real time.
-        </p>
 
         <div class="voi-questions-list" id="voi-questions-container">
           <!-- Populated dynamically by app.js -->
@@ -561,7 +558,7 @@
       <!-- CARD 03: VALIDATED BEDSIDE CLINICAL DECISION RULES (HEART, WELLS PE, CURB-65, ESI) -->
       <section class="stream-card reveal-card" data-reveal-step="3">
         <div class="card-eyebrow-row">
-          <span class="step-tag"><span class="step-num">03</span> VALIDATED BEDSIDE RISK CALCULATORS (HEART · WELLS PE · CURB-65 · RED FLAGS)</span>
+          <span class="step-tag"><span class="step-num">03</span> BEDSIDE RISK CALCULATORS</span>
           <span class="mono-badge" id="esi-summary-badge">ESI v4 Triage</span>
         </div>
         <div class="cdr-grid" id="cdr-cards-container">
@@ -572,12 +569,9 @@
       <!-- CARD 04: RANKED DIFFERENTIAL DIAGNOSIS WITH RULE-IN / RULE-OUT EVIDENCE MATRIX -->
       <section class="stream-card reveal-card" data-reveal-step="4">
         <div class="card-eyebrow-row">
-          <span class="step-tag"><span class="step-num">04</span> RANKED DIFFERENTIAL DIAGNOSIS &amp; RULE-IN / RULE-OUT REASONING (TOP 10 OF 49)</span>
+          <span class="step-tag"><span class="step-num">04</span> RANKED DIFFERENTIAL (TOP 10 OF 49)</span>
           <span class="mono-badge">ICD-10 · Supporting vs. Missing Findings</span>
         </div>
-        <p class="primitive-desc">
-          Each candidate diagnosis displays its calibrated posterior probability, acuity flag (highlighting <strong>CRITICAL RULE-OUT</strong> emergencies), confirmed patient findings (<strong>✓ Present</strong>), pertinent negatives (<strong>✗ Denied</strong>), and unconfirmed textbook findings you can click to add.
-        </p>
         <div class="choice-list" id="choice-candidates-list">
           <!-- Populated dynamically -->
         </div>
@@ -668,6 +662,6 @@
     </div>
   </footer>
 
-  <script type="module" src="./app.js?v=5"></script>
+  <script type="module" src="./app.js?v=6"></script>
 </body>
 </html>

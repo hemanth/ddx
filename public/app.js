@@ -956,7 +956,7 @@ function renderRosTabsAndChart() {
             const isNeg = negSet.has(item.code);
             const stateClass = isPos ? 'is-pos' : isNeg ? 'is-neg' : '';
             return `
-              <div class="ros-item-card ${stateClass}">
+              <div class="ros-item-card ${stateClass}" data-ros-card="${escapeHtml(item.code)}">
                 <div class="ros-item-label">
                   <strong>${escapeHtml(item.shortLabel)}</strong>
                   <small>${escapeHtml(item.code)}</small>
@@ -969,6 +969,15 @@ function renderRosTabsAndChart() {
             `;
           })
           .join('');
+
+        rosQuickGrid.querySelectorAll('[data-ros-card]').forEach((card) => {
+          card.addEventListener('click', (e) => {
+            if (e.target.closest('button')) return;
+            const code = card.getAttribute('data-ros-card');
+            if (getActiveBaseSet().has(code)) removeEvidenceCompletely(code);
+            else markEvidencePresent(code);
+          });
+        });
 
         rosQuickGrid.querySelectorAll('[data-ros-pos]').forEach((btn) => {
           btn.addEventListener('click', () => {
@@ -1047,43 +1056,40 @@ function renderRosTabsAndChart() {
           ? 'Preset'
           : 'Manual';
     return `
-      <span class="evidence-chip ${mode === 'neg' ? 'denied-chip' : mode === 'pmh' ? 'antecedent' : 'positive-chip'}" title="${escapeHtml(item.fullLabel)} (${escapeHtml(item.code)} · IC ${item.ic.toFixed(1)} nats · ${escapeHtml(srcLabel)})">
+      <div class="evidence-chip ${mode === 'neg' ? 'denied-chip' : mode === 'pmh' ? 'antecedent' : 'positive-chip'}" title="${escapeHtml(item.fullLabel)} (${escapeHtml(item.code)} · IC ${item.ic.toFixed(1)} nats · ${escapeHtml(srcLabel)})">
         <button type="button" class="chip-flip-btn" ${flipAttr} title="${escapeHtml(flipTitle)}">
-          <strong>${escapeHtml(prefix)}${escapeHtml(item.clinicianLabel)}${escapeHtml(detStr)}</strong>
+          ${escapeHtml(prefix)}${escapeHtml(item.clinicianLabel)}${escapeHtml(detStr)}
         </button>
-        <span class="chip-source-badge">${escapeHtml(srcLabel)}</span>
         <button type="button" class="chip-remove" data-remove-code="${escapeHtml(item.code)}" aria-label="Remove ${escapeHtml(item.clinicianLabel)}">×</button>
-      </span>
+      </div>
     `;
   };
 
   activeEvidenceChips.innerHTML = `
     <div class="chart-bucket">
       <div class="chart-bucket-header">
-        <span class="mono-label">+ PERTINENT POSITIVES / PRESENTING SYMPTOMS (${posSymptoms.length})</span>
-        <span class="chart-bucket-hint">Click any finding to flip to [− Denies]</span>
+        <span class="mono-label">+ PRESENT (${posSymptoms.length})</span>
       </div>
       <div class="chart-chip-row">
-        ${posSymptoms.length ? posSymptoms.map((x) => renderChip(x, 'pos')).join('') : '<span class="empty-chart-hint">No positive symptoms charted yet · select from ROS tabs or type in HPI note above.</span>'}
+        ${posSymptoms.length ? posSymptoms.map((x) => renderChip(x, 'pos')).join('') : '<span class="empty-chart-hint">None charted.</span>'}
       </div>
     </div>
 
     <div class="chart-bucket">
       <div class="chart-bucket-header">
-        <span class="mono-label">− PERTINENT NEGATIVES / RULED-OUT FINDINGS (${negItems.length})</span>
-        <span class="chart-bucket-hint">Applies Negative Likelihood Ratio (LR−) to rule down competing diagnoses</span>
+        <span class="mono-label">− DENIED (${negItems.length})</span>
       </div>
       <div class="chart-chip-row">
-        ${negItems.length ? negItems.map((x) => renderChip(x, 'neg')).join('') : '<span class="empty-chart-hint">No pertinent negatives charted · click [− No] on Bedside Questions below or type "denies fever" in HPI.</span>'}
+        ${negItems.length ? negItems.map((x) => renderChip(x, 'neg')).join('') : '<span class="empty-chart-hint">None charted.</span>'}
       </div>
     </div>
 
     <div class="chart-bucket">
       <div class="chart-bucket-header">
-        <span class="mono-label">HX · PAST MEDICAL HISTORY, EXPOSURES &amp; RISK FACTORS (${pmhItems.length})</span>
+        <span class="mono-label">HX / RISK FACTORS (${pmhItems.length})</span>
       </div>
       <div class="chart-chip-row">
-        ${pmhItems.length ? pmhItems.map((x) => renderChip(x, 'pmh')).join('') : '<span class="empty-chart-hint">No risk factors or medical antecedents documented.</span>'}
+        ${pmhItems.length ? pmhItems.map((x) => renderChip(x, 'pmh')).join('') : '<span class="empty-chart-hint">None charted.</span>'}
       </div>
     </div>
   `;
@@ -1134,7 +1140,7 @@ evidenceSearchInput?.addEventListener('input', () => {
   evidenceSearchResults.innerHTML = matches
     .map(
       (m) => `
-      <div class="evidence-result-item">
+      <div class="evidence-result-item" data-search-row="${escapeHtml(m.code)}">
         <div>
           <strong>${escapeHtml(getClinicianLabel(m.code))}</strong>
           <div style="font-size:0.76rem; color:var(--card-muted);">${escapeHtml(m.label)} (${escapeHtml(m.code)} · ${m.isAntecedent ? 'PMH / Risk Factor' : 'Symptom'})</div>
@@ -1147,6 +1153,16 @@ evidenceSearchInput?.addEventListener('input', () => {
     `
     )
     .join('');
+
+  evidenceSearchResults.querySelectorAll('[data-search-row]').forEach((row) => {
+    row.addEventListener('click', (e) => {
+      if (e.target.closest('button')) return;
+      const code = row.getAttribute('data-search-row');
+      evidenceSearchInput.value = '';
+      evidenceSearchResults.setAttribute('hidden', '');
+      markEvidencePresent(code);
+    });
+  });
 
   evidenceSearchResults.querySelectorAll('[data-search-pos]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -2141,19 +2157,21 @@ function renderClassification(data, { animate = true } = {}) {
       .map((c, idx) => {
         const pct = Math.max(2, Math.round(c.probability * 100));
         const isCriticalRuleOut = c.ddxSeverity <= 2;
-        const matchedPills = c.matchedSignature
-          .map((s) => `<span class="ddx-ev-pill matched">✓ ${escapeHtml(getClinicianLabel(s.code))}</span>`)
-          .join('');
-        const deniedPills = (c.deniedSignature || [])
-          .map((s) => `<span class="ddx-ev-pill denied">✗ Denies ${escapeHtml(getClinicianLabel(s.code))}</span>`)
-          .join('');
-        const missingPills = c.missingSignature
+        const matchedLine = c.matchedSignature.length
+          ? `<div class="ddx-ev-line matched">✓ ${c.matchedSignature.map((s) => escapeHtml(getClinicianLabel(s.code))).join(' · ')}</div>`
+          : '';
+        const deniedList = c.deniedSignature || [];
+        const deniedLine = deniedList.length
+          ? `<div class="ddx-ev-line denied">✗ Denies: ${deniedList.map((s) => escapeHtml(getClinicianLabel(s.code))).join(' · ')}</div>`
+          : '';
+        const missingBtns = c.missingSignature
           .slice(0, 3)
           .map(
             (s) =>
-              `<button type="button" class="ddx-ev-pill missing" data-add-missing="${escapeHtml(s.code)}" title="Click to mark ${escapeHtml(getClinicianLabel(s.code))} as Present (+)">+ Ask: ${escapeHtml(getClinicianLabel(s.code))}</button>`
+              `<button type="button" class="ddx-ev-pill missing" data-add-missing="${escapeHtml(s.code)}" title="Click to mark ${escapeHtml(getClinicianLabel(s.code))} as Present (+)">+ ${escapeHtml(getClinicianLabel(s.code))}</button>`
           )
           .join('');
+        const missingRow = missingBtns ? `<div class="ddx-ask-row"><span>Ask:</span>${missingBtns}</div>` : '';
 
         return `
           <div class="choice-row ${idx === 0 ? 'winner' : ''}">
@@ -2161,8 +2179,7 @@ function renderClassification(data, { animate = true } = {}) {
               <div class="choice-rank-title">
                 <span class="choice-rank">#${idx + 1}</span>
                 <span class="choice-name">${escapeHtml(c.name)}</span>
-                <span class="mono-badge">ICD-10 ${escapeHtml(c.icd10)}</span>
-                <span class="mono-badge">${escapeHtml(c.organSystemLabel)}</span>
+                <span class="choice-meta-inline">${escapeHtml(c.icd10)} · ${escapeHtml(c.organSystemLabel)}</span>
                 ${isCriticalRuleOut ? '<span class="critical-ruleout-badge">CRITICAL RULE-OUT</span>' : ''}
               </div>
               <div class="choice-stats">
@@ -2174,9 +2191,9 @@ function renderClassification(data, { animate = true } = {}) {
               <div class="choice-bar-fill" style="width: ${pct}%"></div>
             </div>
             <div class="ddx-reasoning-row">
-              ${matchedPills}
-              ${deniedPills}
-              ${missingPills}
+              ${matchedLine}
+              ${deniedLine}
+              ${missingRow}
             </div>
           </div>
         `;
